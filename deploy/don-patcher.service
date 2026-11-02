@@ -1,0 +1,21 @@
+[Unit]
+Description=don-patcher - Linux patch management
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=don-patcher
+Group=don-patcher
+EnvironmentFile=/etc/don-patcher.env
+WorkingDirectory=/opt/don-patcher
+ExecStart=/opt/don-patcher/venv/bin/uvicorn don_patcher.main:app \
+    --host 0.0.0.0 --port ${DON_PATCHER_PORT} \
+    --ssl-keyfile /var/lib/don-patcher/tls.key --ssl-certfile /var/lib/don-patcher/tls.crt \
+    --no-server-header
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=yes
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

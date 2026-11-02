@@ -1,0 +1,295 @@
+import asyncio
+import logging
+import time
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Literal
+
+from fastapi import Depends, FastAPI, HTTPException, Request
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
+from starlette.middleware.sessions import SessionMiddleware
+
+from . import __version__, auth, config, db, jobs, ssh
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+
+STATIC_DIR = Path(__file__).parent / "static"
+CSRF_HEADER = "x-don-patcher"
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    db.init()
+    auth.ensure_admin()
+    ssh.ensure_client_key()
+    jobs.init()
+    scheduler = asyncio.create_task(jobs.scheduler())
+    yield
+    scheduler.cancel()
+
+
+app = FastAPI(title="don-patcher", version=__version__, lifespan=lifespan,
+              docs_url=None, redoc_url=None, openapi_url=None)
+app.add_middleware(SessionMiddleware, secret_key=auth.secret_key(), session_cookie="don-patcher",
+                   same_site="strict", https_only=config.COOKIE_SECURE, max_age=config.SESSION_HOURS * 3600)
+app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
+
+
+@app.middleware("http")
+async def security_headers(request: Request, call_next):
+    response = await call_next(request)
+    response.headers["X-Frame-Options"] = "DENY"
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["Referrer-Policy"] = "no-referrer"
+    response.headers["Content-Security-Policy"] = "default-src 'self'; style-src 'self'; script-src 'self'; frame-ancestors 'none'"
+    return response
+
+
+def _check_csrf(request: Request) -> None:
+    # Cross-site forms can't set custom headers, so requiring one blocks CSRF on state-changing calls.
+    if request.method not in ("GET", "HEAD") and request.headers.get(CSRF_HEADER) != "1":
+        raise HTTPException(403, "Missing CSRF header")
+
+
+def current_user(request: Request) -> str:
+    _check_csrf(request)
+    user = request.session.get("user")
+    if not user:
+        raise HTTPException(401, "Not logged in")
+    return user
+
+
+# ---------------------------------------------------------------- models
+
+HOSTNAME_RE = r"^[A-Za-z0-9.:\-\[\]_]+$"
+
+
+class HostIn(BaseModel):
+    name: str = Field(min_length=1, max_length=100)
+    address: str = Field(min_length=1, max_length=255, pattern=HOSTNAME_RE)
+    port: int = Field(22, ge=1, le=65535)
+    username: str = Field("root", min_length=1, max_length=32, pattern=r"^[a-z_][a-z0-9_.-]*$")
+    group_name: str = Field("", max_length=50)
+
+
+Reboot = Literal["never", "if_required", "always"]
+
+
+class PatchIn(BaseModel):
+    mode: Literal["all", "security", "packages"]
+    packages: list[str] = Field(default_factory=list, max_length=2000)
+    reboot: Reboot = "never"
+
+
+class BulkIn(BaseModel):
+    host_ids: list[int] = Field(min_length=1, max_length=1000)
+    action: Literal["scan", "patch"]
+    mode: Literal["all", "security"] = "security"
+    reboot: Reboot = "never"
+
+
+class LoginIn(BaseModel):
+    username: str = Field(max_length=64)
+    password: str = Field(max_length=256)
+
+
+class PasswordIn(BaseModel):
+    current_password: str = Field(max_length=256)
+    new_password: str = Field(min_length=10, max_length=256)
+
+
+# ---------------------------------------------------------------- auth
+
+_failed_logins: dict[str, list[float]] = {}
+
+
+@app.post("/api/login")
+async def login(body: LoginIn, request: Request):
+    _check_csrf(request)
+    ip = request.client.host if request.client else "?"
+    recent = [t for t in _failed_logins.get(ip, []) if time.time() - t < 900]
+    if len(recent) >= 10:
+        raise HTTPException(429, "Too many failed attempts; try again later")
+    user = auth.authenticate(body.username, body.password)
+    if not user:
+        _failed_logins[ip] = recent + [time.time()]
+        await asyncio.sleep(1)
+        raise HTTPException(401, "Invalid username or password")
+    _failed_logins.pop(ip, None)
+    request.session.clear()
+    request.session["user"] = user["username"]
+    return {"user": user["username"]}
+
+
+@app.post("/api/logout")
+async def logout(request: Request):
+    _check_csrf(request)
+    request.session.clear()
+    return {"ok": True}
+
+
+@app.get("/api/me")
+async def me(user: str = Depends(current_user)):
+    return {"user": user, "version": __version__,
+            "initial_password_pending": config.INITIAL_PASSWORD_FILE.exists()}
+
+
+@app.post("/api/password")
+async def change_password(body: PasswordIn, user: str = Depends(current_user)):
+    if not auth.authenticate(user, body.current_password):
+        raise HTTPException(400, "Current password is incorrect")
+    auth.change_password(user, body.new_password)
+    return {"ok": True}
+
+
+# ---------------------------------------------------------------- hosts
+
+def _host_or_404(host_id: int) -> dict:
+    host = db.one("SELECT * FROM hosts WHERE id = ?", (host_id,))
+    if not host:
+        raise HTTPException(404, "Host not found")
+    return host
+
+
+def _busy_hosts() -> dict[int, str]:
+    rows = db.query("SELECT host_id, kind FROM jobs WHERE status IN ('queued', 'running') ORDER BY id")
+    return {r["host_id"]: r["kind"] for r in rows}
+
+
+@app.get("/api/hosts")
+async def list_hosts(user: str = Depends(current_user)):
+    busy = _busy_hosts()
+    hosts = db.query("SELECT * FROM hosts ORDER BY group_name, name")
+    for h in hosts:
+        h["busy"] = busy.get(h["id"])
+    return hosts
+
+
+@app.post("/api/hosts")
+async def create_host(body: HostIn, user: str = Depends(current_user)):
+    host_id = db.execute("INSERT INTO hosts(name, address, port, username, group_name) VALUES (?, ?, ?, ?, ?)",
+                         (body.name, body.address, body.port, body.username, body.group_name))
+    jobs.enqueue(host_id, "scan", user=user)
+    return _host_or_404(host_id)
+
+
+@app.get("/api/hosts/{host_id}")
+async def get_host(host_id: int, user: str = Depends(current_user)):
+    host = _host_or_404(host_id)
+    host["busy"] = _busy_hosts().get(host_id)
+    host["updates"] = db.query("SELECT * FROM updates WHERE host_id = ? ORDER BY security DESC, kind, package", (host_id,))
+    host["jobs"] = db.query("SELECT id, kind, mode, status, created_by, created, finished FROM jobs "
+                            "WHERE host_id = ? ORDER BY id DESC LIMIT 15", (host_id,))
+    return host
+
+
+@app.put("/api/hosts/{host_id}")
+async def update_host(host_id: int, body: HostIn, user: str = Depends(current_user)):
+    host = _host_or_404(host_id)
+    # A new address or port means a different SSH endpoint, so the pinned key no longer applies.
+    reset_key = host["address"] != body.address or host["port"] != body.port
+    db.execute("UPDATE hosts SET name = ?, address = ?, port = ?, username = ?, group_name = ?"
+               + (", host_key = NULL" if reset_key else "") + " WHERE id = ?",
+               (body.name, body.address, body.port, body.username, body.group_name, host_id))
+    return _host_or_404(host_id)
+
+
+@app.delete("/api/hosts/{host_id}")
+async def delete_host(host_id: int, user: str = Depends(current_user)):
+    _host_or_404(host_id)
+    if _busy_hosts().get(host_id):
+        raise HTTPException(409, "Host has a job in progress")
+    db.execute("DELETE FROM hosts WHERE id = ?", (host_id,))
+    return {"ok": True}
+
+
+@app.post("/api/hosts/{host_id}/forget-key")
+async def forget_host_key(host_id: int, user: str = Depends(current_user)):
+    _host_or_404(host_id)
+    db.execute("UPDATE hosts SET host_key = NULL WHERE id = ?", (host_id,))
+    return {"ok": True}
+
+
+@app.post("/api/hosts/{host_id}/scan")
+async def scan_host(host_id: int, user: str = Depends(current_user)):
+    _host_or_404(host_id)
+    return {"job_id": jobs.enqueue(host_id, "scan", user=user)}
+
+
+@app.post("/api/hosts/{host_id}/patch")
+async def patch_host(host_id: int, body: PatchIn, user: str = Depends(current_user)):
+    host = _host_or_404(host_id)
+    if not host["os_family"]:
+        raise HTTPException(400, "Scan the host successfully before patching")
+    if body.mode == "packages" and not body.packages:
+        raise HTTPException(400, "No packages selected")
+    job_id = jobs.enqueue(host_id, "patch", mode=body.mode, packages=body.packages, reboot=body.reboot, user=user)
+    return {"job_id": job_id}
+
+
+@app.post("/api/bulk")
+async def bulk(body: BulkIn, user: str = Depends(current_user)):
+    job_ids, skipped = [], []
+    for host_id in body.host_ids:
+        host = db.one("SELECT id, os_family FROM hosts WHERE id = ?", (host_id,))
+        if not host:
+            continue
+        if body.action == "scan":
+            job_ids.append(jobs.enqueue(host_id, "scan", user=user))
+        elif host["os_family"]:
+            job_ids.append(jobs.enqueue(host_id, "patch", mode=body.mode, reboot=body.reboot, user=user))
+        else:
+            skipped.append(host_id)
+    return {"job_ids": job_ids, "skipped": skipped}
+
+
+# ---------------------------------------------------------------- jobs & misc
+
+@app.get("/api/jobs")
+async def list_jobs(host_id: int | None = None, limit: int = 100, user: str = Depends(current_user)):
+    sql = ("SELECT j.id, j.host_id, h.name AS host_name, j.kind, j.mode, j.reboot, j.status, j.created_by, "
+           "j.created, j.started, j.finished FROM jobs j LEFT JOIN hosts h ON h.id = j.host_id")
+    params: tuple = ()
+    if host_id is not None:
+        sql += " WHERE j.host_id = ?"
+        params = (host_id,)
+    return db.query(sql + " ORDER BY j.id DESC LIMIT ?", params + (min(max(limit, 1), 500),))
+
+
+@app.get("/api/jobs/{job_id}")
+async def get_job(job_id: int, user: str = Depends(current_user)):
+    job = db.one("SELECT j.*, h.name AS host_name FROM jobs j LEFT JOIN hosts h ON h.id = j.host_id WHERE j.id = ?",
+                 (job_id,))
+    if not job:
+        raise HTTPException(404, "Job not found")
+    return job
+
+
+@app.get("/api/summary")
+async def summary(user: str = Depends(current_user)):
+    row = db.one("""
+        SELECT COUNT(*) AS hosts,
+               SUM(last_status = 'ok' AND pending_count = 0 AND security_count = 0) AS up_to_date,
+               SUM(pending_count > 0 OR security_count > 0) AS needs_updates,
+               COALESCE(SUM(pending_count), 0) AS pending,
+               COALESCE(SUM(security_count), 0) AS security,
+               SUM(reboot_required = 'yes') AS reboot_required,
+               SUM(last_status = 'error') AS errors
+        FROM hosts""")
+    row = {k: v or 0 for k, v in row.items()}
+    row["families"] = db.query("SELECT os_family AS family, COUNT(*) AS count FROM hosts "
+                               "WHERE os_family IS NOT NULL GROUP BY os_family")
+    row["running_jobs"] = db.one("SELECT COUNT(*) AS n FROM jobs WHERE status IN ('queued', 'running')")["n"]
+    return row
+
+
+@app.get("/api/ssh-key")
+async def ssh_key(user: str = Depends(current_user)):
+    return {"public_key": ssh.public_key()}
+
+
+@app.get("/")
+async def index():
+    return FileResponse(STATIC_DIR / "index.html")

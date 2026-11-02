@@ -1,0 +1,242 @@
+"""Background jobs: scanning hosts and applying patches over SSH."""
+
+import asyncio
+import json
+import logging
+import time
+from contextlib import asynccontextmanager
+from datetime import datetime, timedelta, timezone
+
+from . import config, db, distros, ssh
+
+log = logging.getLogger("don_patcher.jobs")
+
+MAX_OUTPUT = 1_000_000
+
+_host_locks: dict[int, asyncio.Lock] = {}
+_semaphore: asyncio.Semaphore | None = None
+_tasks: set[asyncio.Task] = set()
+
+
+def init() -> None:
+    global _semaphore
+    _semaphore = asyncio.Semaphore(config.MAX_PARALLEL)
+    db.execute(
+        "UPDATE jobs SET status = 'failed', finished = ?, output = output || ? "
+        "WHERE status IN ('queued', 'running')",
+        (db.now(), "\n[interrupted: don-patcher restarted]\n"),
+    )
+
+
+class JobLog:
+    """Collects job output and periodically persists it so the UI can follow along."""
+
+    def __init__(self, job_id: int):
+        self.job_id = job_id
+        self.parts: list[str] = []
+        self._last_flush = 0.0
+
+    def write(self, text: str) -> None:
+        self.parts.append(text)
+        if time.monotonic() - self._last_flush > 1.0:
+            self.flush()
+
+    def flush(self) -> None:
+        text = "".join(self.parts)
+        if len(text) > MAX_OUTPUT:
+            text = "[... output truncated ...]\n" + text[-MAX_OUTPUT:]
+            self.parts = [text]
+        db.execute("UPDATE jobs SET output = ? WHERE id = ?", (text, self.job_id))
+        self._last_flush = time.monotonic()
+
+
+def enqueue(host_id: int, kind: str, *, mode: str | None = None, packages: list[str] | None = None,
+            reboot: str = "never", user: str | None = None) -> int:
+    if kind == "scan":
+        existing = db.one("SELECT id FROM jobs WHERE host_id = ? AND kind = 'scan' AND status IN ('queued', 'running')",
+                          (host_id,))
+        if existing:
+            return existing["id"]
+    job_id = db.execute(
+        "INSERT INTO jobs(host_id, kind, mode, packages, reboot, status, created_by) VALUES (?, ?, ?, ?, ?, 'queued', ?)",
+        (host_id, kind, mode, json.dumps(packages or []), reboot, user),
+    )
+    task = asyncio.create_task(_run(job_id))
+    _tasks.add(task)
+    task.add_done_callback(_tasks.discard)
+    return job_id
+
+
+async def _run(job_id: int) -> None:
+    job = db.one("SELECT * FROM jobs WHERE id = ?", (job_id,))
+    lock = _host_locks.setdefault(job["host_id"], asyncio.Lock())
+    # Take the per-host lock first so queued work for a busy host doesn't hold a parallelism slot.
+    async with lock, _semaphore:
+        db.execute("UPDATE jobs SET status = 'running', started = ? WHERE id = ?", (db.now(), job_id))
+        jl = JobLog(job_id)
+        status = "failed"
+        try:
+            if job["kind"] == "scan":
+                await scan_host(job["host_id"], jl)
+            else:
+                await patch_host(job["host_id"], job, jl)
+            status = "success"
+        except asyncio.CancelledError:
+            jl.write("\n[cancelled]\n")
+            raise
+        except Exception as exc:
+            if not isinstance(exc, (ssh.SSHError, distros.UnsupportedOS, RuntimeError, ValueError)):
+                log.exception("Job %s failed", job_id)
+            jl.write(f"\nERROR: {exc}\n")
+        finally:
+            jl.flush()
+            db.execute("UPDATE jobs SET status = ?, finished = ? WHERE id = ?", (status, db.now(), job_id))
+
+
+@asynccontextmanager
+async def _session(host: dict):
+    conn, key = await ssh.connect(host)
+    try:
+        if not host.get("host_key") and key:
+            db.execute("UPDATE hosts SET host_key = ? WHERE id = ?", (key, host["id"]))
+            host["host_key"] = key
+        yield conn
+    finally:
+        conn.close()
+        await conn.wait_closed()
+
+
+def _get_host(host_id: int) -> dict:
+    host = db.one("SELECT * FROM hosts WHERE id = ?", (host_id,))
+    if not host:
+        raise ValueError("Host no longer exists")
+    return host
+
+
+async def scan_host(host_id: int, jl: JobLog) -> None:
+    host = _get_host(host_id)
+    db.execute("UPDATE hosts SET last_attempt = ? WHERE id = ?", (db.now(), host_id))
+    try:
+        jl.write(f"Connecting to {host['username']}@{host['address']}:{host['port']}...\n")
+        async with _session(host) as conn:
+            run = dict(root=True, user=host["username"], timeout=config.SCAN_TIMEOUT)
+            _, out, _ = await ssh.run(conn, distros.OS_PROBE, root=False, user=host["username"], timeout=60)
+            info = distros.parse_probe(out)
+            family = distros.detect_family(info["os_id"], info["id_like"])
+            adapter = distros.adapter_for(family, info["os_id"])
+            jl.write(f"Detected {info['os_name']} (kernel {info['kernel']}, {family})\n")
+
+            jl.write("Refreshing package metadata and checking for updates...\n")
+            code, out, err = await ssh.run(conn, adapter.scan_script(), **run)
+            if code != 0:
+                raise RuntimeError(ssh.sudo_hint(err) or f"Update check failed (exit {code}): {(err or out)[-800:].strip()}")
+            for line in err.splitlines():
+                if line.startswith("WARNING"):
+                    jl.write(line + "\n")
+            updates = adapter.parse_scan(out)
+
+            _, out, err = await ssh.run(conn, adapter.reboot_script(), **run)
+            lines = out.strip().splitlines()
+            reboot = lines[-1] if lines and lines[-1] in ("yes", "no", "unknown") else "unknown"
+    except Exception as exc:
+        db.execute("UPDATE hosts SET last_status = 'error', last_error = ? WHERE id = ?", (str(exc), host_id))
+        raise
+
+    security = sum(u["security"] for u in updates)
+    with db.transaction() as conn:
+        conn.execute("DELETE FROM updates WHERE host_id = ?", (host_id,))
+        conn.executemany(
+            "INSERT INTO updates(host_id, kind, package, arch, current_version, new_version, repo, security, advisory) "
+            "VALUES (:host_id, :kind, :package, :arch, :current_version, :new_version, :repo, :security, :advisory)",
+            [{**u, "host_id": host_id} for u in updates],
+        )
+        conn.execute(
+            "UPDATE hosts SET os_family = ?, os_id = ?, os_name = ?, os_version = ?, kernel = ?, arch = ?, "
+            "uptime_seconds = ?, reboot_required = ?, pending_count = ?, security_count = ?, last_scan = ?, "
+            "last_status = 'ok', last_error = NULL WHERE id = ?",
+            (family, info["os_id"], info["os_name"], info["os_version"], info["kernel"], info["arch"],
+             info["uptime_seconds"], reboot, sum(1 for u in updates if u["kind"] == "package"), security,
+             db.now(), host_id),
+        )
+    jl.write(f"Found {len(updates)} pending update(s), {security} security. Reboot required: {reboot}.\n")
+
+
+async def patch_host(host_id: int, job: dict, jl: JobLog) -> None:
+    host = _get_host(host_id)
+    if not host["os_family"]:
+        raise RuntimeError("Host has not been scanned successfully yet; run a scan first")
+    adapter = distros.adapter_for(host["os_family"], host["os_id"] or "")
+    mode = job["mode"]
+    selected = json.loads(job["packages"] or "[]")
+    packages: list[str] = []
+    patches: list[str] = []
+
+    if mode == "security" and adapter.family == "apt":
+        # apt has no native security-only switch; upgrade exactly the packages the last scan flagged.
+        packages = [r["package"] for r in db.query(
+            "SELECT package FROM updates WHERE host_id = ? AND security = 1 AND kind = 'package'", (host_id,))]
+        if not packages:
+            jl.write("No security updates pending according to the last scan.\n")
+            return
+    elif mode == "packages":
+        kinds = {r["package"]: r["kind"] for r in db.query("SELECT package, kind FROM updates WHERE host_id = ?", (host_id,))}
+        packages = [p for p in selected if kinds.get(p, "package") == "package"]
+        patches = [p for p in selected if kinds.get(p) == "patch"]
+        if not packages and not patches:
+            raise ValueError("No packages selected")
+    distros.validate_names(packages + patches)
+
+    script = adapter.patch_script(mode, packages, patches)
+    label = {"all": "all updates", "security": "security updates", "packages": f"{len(selected)} selected item(s)"}[mode]
+    jl.write(f"Applying {label} on {host['name']} ({host['os_name']})\n" + "-" * 60 + "\n")
+
+    async with _session(host) as conn:
+        run = dict(root=True, user=host["username"])
+        code, out, _ = await ssh.run(conn, script, timeout=config.PATCH_TIMEOUT, on_output=jl.write, **run)
+        if code != 0:
+            raise RuntimeError(ssh.sudo_hint(out) or f"Package manager exited with code {code}")
+        jl.write("-" * 60 + "\nPatching completed successfully.\n")
+
+        reboot = job["reboot"]
+        do_reboot = reboot == "always"
+        if reboot == "if_required":
+            _, out, _ = await ssh.run(conn, adapter.reboot_script(), timeout=120, **run)
+            needed = out.strip().splitlines()[-1:] == ["yes"]
+            jl.write(f"Reboot required: {'yes' if needed else 'no'}\n")
+            do_reboot = needed
+        if do_reboot:
+            jl.write("Rebooting host...\n")
+            await ssh.run(conn, distros.REBOOT_SCRIPT, timeout=60, **run)
+
+    if do_reboot:
+        await _wait_for_host(host, jl)
+    jl.write("Re-scanning host...\n")
+    await scan_host(host_id, jl)
+
+
+async def _wait_for_host(host: dict, jl: JobLog) -> None:
+    await asyncio.sleep(20)
+    deadline = time.monotonic() + config.REBOOT_WAIT_TIMEOUT
+    while time.monotonic() < deadline:
+        try:
+            async with _session(host):
+                jl.write("Host is back online.\n")
+                return
+        except ssh.SSHError:
+            await asyncio.sleep(10)
+    raise RuntimeError(f"Host did not come back within {int(config.REBOOT_WAIT_TIMEOUT)}s after reboot")
+
+
+async def scheduler() -> None:
+    """Periodically queue scans for hosts that are due, and prune old job history."""
+    while True:
+        try:
+            if config.SCAN_INTERVAL_HOURS > 0:
+                cutoff = (datetime.now(timezone.utc) - timedelta(hours=config.SCAN_INTERVAL_HOURS)).strftime("%Y-%m-%d %H:%M:%S")
+                for row in db.query("SELECT id FROM hosts WHERE last_attempt IS NULL OR last_attempt < ?", (cutoff,)):
+                    enqueue(row["id"], "scan", user="scheduler")
+            retention = (datetime.now(timezone.utc) - timedelta(days=config.JOB_RETENTION_DAYS)).strftime("%Y-%m-%d %H:%M:%S")
+            db.execute("DELETE FROM jobs WHERE created < ? AND status NOT IN ('queued', 'running')", (retention,))
+        except Exception:
+            log.exception("Scheduler iteration failed")
+        await asyncio.sleep(300)

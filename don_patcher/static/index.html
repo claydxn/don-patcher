@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>don-patcher</title>
+  <link rel="stylesheet" href="/static/style.css">
+  <link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
+</head>
+<body>
+  <header class="topbar hidden" id="topbar">
+    <a class="brand" href="#/">
+      <img src="/static/favicon.svg" alt="" width="22" height="22"> don-patcher
+    </a>
+    <nav>
+      <a href="#/" data-nav="dashboard">Dashboard</a>
+      <a href="#/jobs" data-nav="jobs">Jobs</a>
+      <a href="#/settings" data-nav="settings">Settings</a>
+    </nav>
+    <div class="spacer"></div>
+    <span class="muted" id="whoami"></span>
+    <button class="btn ghost small" id="logout">Log out</button>
+  </header>
+
+  <main id="app"></main>
+
+  <div class="modal-backdrop hidden" id="modal">
+    <div class="modal" role="dialog" aria-modal="true">
+      <div class="modal-head">
+        <h2 id="modal-title"></h2>
+        <button class="btn ghost small" id="modal-close" aria-label="Close">&#x2715;</button>
+      </div>
+      <div id="modal-body"></div>
+    </div>
+  </div>
+
+  <div id="toasts"></div>
+  <script src="/static/app.js"></script>
+</body>
+</html>

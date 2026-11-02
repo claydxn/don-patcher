@@ -1,0 +1,656 @@
+"use strict";
+
+// ------------------------------------------------------------------ helpers
+
+const $ = (sel, root = document) => root.querySelector(sel);
+const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
+
+function esc(value) {
+  return String(value ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+}
+
+class ApiError extends Error {
+  constructor(status, message) { super(message); this.status = status; }
+}
+
+async function api(path, { method = "GET", body } = {}) {
+  const opts = { method, headers: { "X-Don-Patcher": "1" }, credentials: "same-origin" };
+  if (body !== undefined) {
+    opts.headers["Content-Type"] = "application/json";
+    opts.body = JSON.stringify(body);
+  }
+  const res = await fetch(path, opts);
+  let data = null;
+  try { data = await res.json(); } catch { /* empty body */ }
+  if (res.status === 401 && path !== "/api/login") {
+    showLogin();
+    throw new ApiError(401, "Not logged in");
+  }
+  if (!res.ok) {
+    let msg = data?.detail ?? res.statusText;
+    if (Array.isArray(msg)) msg = msg.map(d => `${d.loc?.slice(-1)[0]}: ${d.msg}`).join("; ");
+    throw new ApiError(res.status, msg);
+  }
+  return data;
+}
+
+function toast(message, kind = "") {
+  const el = document.createElement("div");
+  el.className = `toast ${kind}`;
+  el.textContent = message;
+  $("#toasts").append(el);
+  setTimeout(() => el.remove(), kind === "bad" ? 7000 : 4000);
+}
+
+function parseTs(ts) { return ts ? new Date(ts.replace(" ", "T") + "Z") : null; }
+
+function ago(ts) {
+  const d = parseTs(ts);
+  if (!d) return "never";
+  const s = Math.max(0, (Date.now() - d.getTime()) / 1000);
+  if (s < 60) return "just now";
+  if (s < 3600) return `${Math.floor(s / 60)}m ago`;
+  if (s < 86400) return `${Math.floor(s / 3600)}h ago`;
+  return `${Math.floor(s / 86400)}d ago`;
+}
+
+function fmtTime(ts) { const d = parseTs(ts); return d ? d.toLocaleString() : "—"; }
+
+function fmtUptime(sec) {
+  if (sec == null) return "—";
+  const d = Math.floor(sec / 86400), h = Math.floor(sec % 86400 / 3600), m = Math.floor(sec % 3600 / 60);
+  return d ? `${d}d ${h}h` : h ? `${h}h ${m}m` : `${m}m`;
+}
+
+const FAMILY_LABEL = { apt: "apt", dnf: "dnf", zypper: "zypper" };
+const MODE_LABEL = { all: "All updates", security: "Security only", packages: "Selected" };
+const REBOOT_LABEL = { never: "No reboot", if_required: "Reboot if required", always: "Always reboot" };
+
+function statusBadge(h) {
+  if (h.busy) return `<span class="badge info"><span class="spin"></span> ${h.busy === "scan" ? "Scanning" : "Patching"}</span>`;
+  if (h.last_status === "error") return `<span class="badge bad" title="${esc(h.last_error)}">Error</span>`;
+  if (!h.last_scan) return `<span class="badge">Not scanned</span>`;
+  if (h.security_count > 0) return `<span class="badge bad">Security updates</span>`;
+  if (h.pending_count > 0) return `<span class="badge warn">Updates available</span>`;
+  return `<span class="badge ok">Up to date</span>`;
+}
+
+function rebootBadge(v) {
+  if (v === "yes") return `<span class="badge warn">Required</span>`;
+  if (v === "no") return `<span class="muted">No</span>`;
+  return `<span class="muted">—</span>`;
+}
+
+function jobBadge(status) {
+  const cls = { success: "ok", failed: "bad", running: "info", queued: "" }[status] ?? "";
+  const spin = status === "running" ? `<span class="spin"></span> ` : "";
+  return `<span class="badge ${cls}">${spin}${esc(status)}</span>`;
+}
+
+function rebootSelect(id) {
+  return `<select id="${id}" title="Reboot behaviour after patching">${
+    Object.entries(REBOOT_LABEL).map(([v, l]) => `<option value="${v}"${v === "if_required" ? " selected" : ""}>${l}</option>`).join("")
+  }</select>`;
+}
+
+// ------------------------------------------------------------------ modal
+
+function openModal(title, html, { narrow = false } = {}) {
+  $("#modal-title").textContent = title;
+  $("#modal-body").innerHTML = html;
+  $(".modal").classList.toggle("narrow", narrow);
+  $("#modal").classList.remove("hidden");
+}
+
+function closeModal() {
+  $("#modal").classList.add("hidden");
+  $("#modal-body").innerHTML = "";
+  stopJobPoll();
+}
+
+function confirmModal(title, message, { confirmLabel = "Confirm", danger = false } = {}) {
+  return new Promise(resolve => {
+    openModal(title, `
+      <p>${message}</p>
+      <div class="modal-actions">
+        <button class="btn" data-answer="no">Cancel</button>
+        <button class="btn ${danger ? "danger solid" : "primary"}" data-answer="yes">${esc(confirmLabel)}</button>
+      </div>`, { narrow: true });
+    $$("#modal-body [data-answer]").forEach(b => b.addEventListener("click", () => {
+      pendingConfirm = null;
+      closeModal();
+      resolve(b.dataset.answer === "yes");
+    }));
+    pendingConfirm = resolve;
+  });
+}
+let pendingConfirm = null;
+
+$("#modal-close").addEventListener("click", () => { closeModal(); pendingConfirm?.(false); pendingConfirm = null; });
+$("#modal").addEventListener("click", e => {
+  if (e.target.id === "modal") { closeModal(); pendingConfirm?.(false); pendingConfirm = null; }
+});
+document.addEventListener("keydown", e => {
+  if (e.key === "Escape" && !$("#modal").classList.contains("hidden")) {
+    closeModal(); pendingConfirm?.(false); pendingConfirm = null;
+  }
+});
+
+// ------------------------------------------------------------------ job log viewer
+
+let jobPollTimer = null;
+
+function stopJobPoll() { clearTimeout(jobPollTimer); jobPollTimer = null; }
+
+async function showJob(jobId) {
+  stopJobPoll();
+  openModal(`Job #${jobId}`, `<div id="job-meta" class="muted"></div><pre class="log" id="job-log">Loading…</pre>`);
+  const tick = async () => {
+    let job;
+    try { job = await api(`/api/jobs/${jobId}`); } catch (e) { $("#job-log").textContent = e.message; return; }
+    if ($("#modal").classList.contains("hidden")) return;
+    const kind = job.kind === "patch" ? `Patch · ${MODE_LABEL[job.mode] ?? job.mode} · ${REBOOT_LABEL[job.reboot] ?? ""}` : "Scan";
+    $("#modal-title").textContent = `Job #${job.id} — ${job.host_name ?? "deleted host"}`;
+    $("#job-meta").innerHTML = `${jobBadge(job.status)} ${esc(kind)} · started by ${esc(job.created_by ?? "—")} · ${fmtTime(job.created)}<br><br>`;
+    const log = $("#job-log");
+    const atBottom = log.scrollTop + log.clientHeight >= log.scrollHeight - 30;
+    log.textContent = job.output || (job.status === "queued" ? "Waiting for a free worker…" : "");
+    if (atBottom) log.scrollTop = log.scrollHeight;
+    if (job.status === "queued" || job.status === "running") jobPollTimer = setTimeout(tick, 1500);
+    else refreshView();
+  };
+  tick();
+}
+
+// ------------------------------------------------------------------ login
+
+function showLogin() {
+  stopRefresh();
+  $("#topbar").classList.add("hidden");
+  closeModal();
+  $("#app").innerHTML = `
+    <div class="login-wrap">
+      <form class="panel login" id="login-form">
+        <div class="brand"><img src="/static/favicon.svg" alt="" width="26" height="26"> don-patcher</div>
+        <label class="field"><span>Username</span><input name="username" autocomplete="username" required autofocus></label>
+        <label class="field"><span>Password</span><input name="password" type="password" autocomplete="current-password" required></label>
+        <div class="error-text" id="login-error"></div>
+        <button class="btn primary block">Sign in</button>
+      </form>
+    </div>`;
+  $("#login-form").addEventListener("submit", async e => {
+    e.preventDefault();
+    const f = new FormData(e.target);
+    try {
+      await api("/api/login", { method: "POST", body: { username: f.get("username"), password: f.get("password") } });
+      await boot();
+    } catch (err) {
+      $("#login-error").textContent = err.message;
+    }
+  });
+}
+
+// ------------------------------------------------------------------ dashboard
+
+const state = {
+  me: null,
+  selectedHosts: new Set(),
+  selectedPkgs: new Set(),
+  filter: "",
+  pkgHostId: null,
+};
+
+let refreshTimer = null;
+function stopRefresh() { clearInterval(refreshTimer); refreshTimer = null; }
+function startRefresh(fn, ms = 5000) { stopRefresh(); refreshTimer = setInterval(fn, ms); }
+
+async function renderDashboard() {
+  $("#app").innerHTML = `
+    <div class="page-head">
+      <h1>Dashboard</h1>
+      <div class="spacer"></div>
+      <button class="btn" id="scan-all">Scan all</button>
+      <button class="btn primary" id="add-host">+ Add host</button>
+    </div>
+    <div class="cards" id="cards"></div>
+    <div class="panel">
+      <div class="panel-head">
+        <input id="filter" placeholder="Filter hosts…" value="${esc(state.filter)}">
+        <div class="spacer"></div>
+        <div class="bulkbar" id="bulkbar">
+          <span class="muted" id="sel-count"></span>
+          ${rebootSelect("bulk-reboot")}
+          <button class="btn small" data-bulk="scan">Scan</button>
+          <button class="btn small" data-bulk="security">Patch security</button>
+          <button class="btn small primary" data-bulk="all">Patch all</button>
+        </div>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead><tr>
+            <th class="check"><input type="checkbox" id="check-all" title="Select all"></th>
+            <th>Host</th><th>OS</th><th>Kernel</th><th>Pending</th><th>Security</th>
+            <th>Reboot</th><th>Last scan</th><th>Status</th>
+          </tr></thead>
+          <tbody id="host-rows"><tr><td colspan="9" class="empty">Loading…</td></tr></tbody>
+        </table>
+      </div>
+    </div>`;
+
+  $("#add-host").addEventListener("click", () => hostForm());
+  $("#scan-all").addEventListener("click", async () => {
+    const hosts = await api("/api/hosts");
+    if (!hosts.length) return toast("No hosts yet");
+    await api("/api/bulk", { method: "POST", body: { host_ids: hosts.map(h => h.id), action: "scan" } });
+    toast(`Queued scans for ${hosts.length} host(s)`);
+    refreshDashboard();
+  });
+  $("#filter").addEventListener("input", e => { state.filter = e.target.value; refreshDashboard(); });
+  $("#check-all").addEventListener("change", e => {
+    $$("#host-rows input[data-host]").forEach(cb => {
+      cb.checked = e.target.checked;
+      e.target.checked ? state.selectedHosts.add(+cb.dataset.host) : state.selectedHosts.delete(+cb.dataset.host);
+    });
+    updateSelCount();
+  });
+  $("#host-rows").addEventListener("change", e => {
+    if (!e.target.dataset.host) return;
+    const id = +e.target.dataset.host;
+    e.target.checked ? state.selectedHosts.add(id) : state.selectedHosts.delete(id);
+    updateSelCount();
+  });
+  $$("[data-bulk]").forEach(b => b.addEventListener("click", () => bulkAction(b.dataset.bulk)));
+
+  await refreshDashboard();
+  startRefresh(refreshDashboard, 5000);
+}
+
+function updateSelCount() {
+  const n = state.selectedHosts.size;
+  $("#sel-count").textContent = n ? `${n} selected` : "Select hosts for bulk actions";
+  $$("[data-bulk]").forEach(b => (b.disabled = n === 0));
+}
+
+async function refreshDashboard() {
+  const [summary, hosts] = await Promise.all([api("/api/summary"), api("/api/hosts")]);
+  if (!$("#host-rows")) return;
+  const ids = new Set(hosts.map(h => h.id));
+  [...state.selectedHosts].forEach(id => ids.has(id) || state.selectedHosts.delete(id));
+
+  const card = (label, value, cls = "") => `<div class="card ${cls}"><div class="label">${label}</div><div class="value">${value}</div></div>`;
+  $("#cards").innerHTML =
+    card("Hosts", summary.hosts) +
+    card("Up to date", summary.up_to_date, "ok") +
+    card("Need updates", summary.needs_updates, summary.needs_updates ? "warn" : "") +
+    card("Security updates", summary.security, summary.security ? "bad" : "") +
+    card("Reboot required", summary.reboot_required, summary.reboot_required ? "warn" : "") +
+    card("Errors", summary.errors, summary.errors ? "bad" : "");
+
+  const q = state.filter.trim().toLowerCase();
+  const shown = hosts.filter(h => !q || [h.name, h.address, h.os_name, h.group_name, h.os_family].some(v => (v ?? "").toLowerCase().includes(q)));
+  if (!hosts.length) {
+    $("#host-rows").innerHTML = `<tr><td colspan="9" class="empty">No hosts yet. Add one with <b>+ Add host</b> — first copy the SSH key from <a href="#/settings">Settings</a>.</td></tr>`;
+  } else if (!shown.length) {
+    $("#host-rows").innerHTML = `<tr><td colspan="9" class="empty">No hosts match the filter.</td></tr>`;
+  } else {
+    let lastGroup = null;
+    $("#host-rows").innerHTML = shown.map(h => {
+      let groupRow = "";
+      if (h.group_name !== lastGroup && hosts.some(x => x.group_name)) {
+        lastGroup = h.group_name;
+        groupRow = `<tr><td colspan="9" class="muted"><b>${esc(h.group_name || "Ungrouped")}</b></td></tr>`;
+      }
+      return groupRow + `<tr>
+        <td class="check"><input type="checkbox" data-host="${h.id}" ${state.selectedHosts.has(h.id) ? "checked" : ""}></td>
+        <td><a href="#/host/${h.id}"><b>${esc(h.name)}</b></a><div class="muted mono">${esc(h.username)}@${esc(h.address)}${h.port !== 22 ? ":" + h.port : ""}</div></td>
+        <td>${h.os_name ? esc(h.os_name) + ` <span class="badge">${esc(FAMILY_LABEL[h.os_family] ?? "")}</span>` : '<span class="muted">—</span>'}</td>
+        <td class="mono">${esc(h.kernel || "—")}</td>
+        <td>${h.last_scan ? h.pending_count : "—"}</td>
+        <td>${h.security_count ? `<span class="badge bad">${h.security_count}</span>` : h.last_scan ? "0" : "—"}</td>
+        <td>${rebootBadge(h.reboot_required)}</td>
+        <td class="nowrap" title="${esc(fmtTime(h.last_scan))}">${ago(h.last_scan)}</td>
+        <td>${statusBadge(h)}</td>
+      </tr>`;
+    }).join("");
+  }
+  $("#check-all").checked = shown.length > 0 && shown.every(h => state.selectedHosts.has(h.id));
+  updateSelCount();
+}
+
+async function bulkAction(kind) {
+  const ids = [...state.selectedHosts];
+  if (!ids.length) return;
+  const reboot = $("#bulk-reboot").value;
+  if (kind === "scan") {
+    await api("/api/bulk", { method: "POST", body: { host_ids: ids, action: "scan" } });
+    toast(`Queued scans for ${ids.length} host(s)`);
+  } else {
+    const ok = await confirmModal("Apply patches",
+      `Apply <b>${kind === "all" ? "all available updates" : "security updates"}</b> to <b>${ids.length}</b> host(s)?<br><br>Reboot: <b>${REBOOT_LABEL[reboot]}</b>.`,
+      { confirmLabel: "Patch now", danger: true });
+    if (!ok) return;
+    const res = await api("/api/bulk", { method: "POST", body: { host_ids: ids, action: "patch", mode: kind, reboot } });
+    toast(`Queued patching on ${res.job_ids.length} host(s)` + (res.skipped.length ? `; ${res.skipped.length} skipped (never scanned)` : ""));
+  }
+  refreshDashboard();
+}
+
+// ------------------------------------------------------------------ host form
+
+function hostForm(host = null) {
+  const v = host ?? { name: "", address: "", port: 22, username: "root", group_name: "" };
+  openModal(host ? `Edit ${host.name}` : "Add host", `
+    <form id="host-form">
+      <div class="field-row">
+        <label class="field"><span>Display name</span><input name="name" required maxlength="100" value="${esc(v.name)}" placeholder="web-01"></label>
+        <label class="field"><span>Group (optional)</span><input name="group_name" maxlength="50" value="${esc(v.group_name)}" placeholder="production"></label>
+      </div>
+      <div class="field-row">
+        <label class="field"><span>Address (IP or hostname)</span><input name="address" required value="${esc(v.address)}" placeholder="192.168.1.20"></label>
+        <label class="field"><span>SSH port</span><input name="port" type="number" min="1" max="65535" value="${v.port}"></label>
+      </div>
+      <label class="field"><span>SSH user</span><input name="username" required value="${esc(v.username)}">
+        <small class="muted">Use <code>root</code>, or a user with passwordless sudo (see Settings).</small></label>
+      <div class="error-text" id="host-error"></div>
+      <div class="modal-actions">
+        <button type="button" class="btn" id="host-cancel">Cancel</button>
+        <button class="btn primary">${host ? "Save" : "Add & scan"}</button>
+      </div>
+    </form>`, { narrow: true });
+  $("#host-cancel").addEventListener("click", closeModal);
+  $("#host-form").addEventListener("submit", async e => {
+    e.preventDefault();
+    const f = new FormData(e.target);
+    const body = { name: f.get("name").trim(), address: f.get("address").trim(), port: +f.get("port") || 22,
+                   username: f.get("username").trim(), group_name: f.get("group_name").trim() };
+    try {
+      const saved = await api(host ? `/api/hosts/${host.id}` : "/api/hosts", { method: host ? "PUT" : "POST", body });
+      closeModal();
+      toast(host ? "Host updated" : `Added ${saved.name}; scanning…`);
+      refreshView();
+    } catch (err) {
+      $("#host-error").textContent = err.message;
+    }
+  });
+}
+
+// ------------------------------------------------------------------ host detail
+
+async function renderHost(id) {
+  if (state.pkgHostId !== id) { state.selectedPkgs.clear(); state.pkgHostId = id; }
+  $("#app").innerHTML = `<div class="empty">Loading…</div>`;
+  await refreshHost(id, true);
+  startRefresh(() => refreshHost(id, false), 4000);
+}
+
+let lastHostJson = "";
+
+async function refreshHost(id, initial) {
+  let h;
+  try { h = await api(`/api/hosts/${id}`); }
+  catch (e) { if (e.status === 404) { $("#app").innerHTML = `<div class="empty">Host not found. <a href="#/">Back</a></div>`; stopRefresh(); } return; }
+  const json = JSON.stringify(h);
+  if (!initial && json === lastHostJson) return;
+  lastHostJson = json;
+  const rebootValue = $("#host-reboot")?.value;
+
+  const names = new Set(h.updates.map(u => u.package));
+  [...state.selectedPkgs].forEach(p => names.has(p) || state.selectedPkgs.delete(p));
+  const busy = !!h.busy;
+
+  $("#app").innerHTML = `
+    <div class="page-head">
+      <div>
+        <div class="muted"><a href="#/">Dashboard</a> / ${esc(h.group_name || "Ungrouped")}</div>
+        <h1>${esc(h.name)} ${statusBadge(h)}</h1>
+      </div>
+      <div class="spacer"></div>
+      <button class="btn" data-act="edit">Edit</button>
+      <button class="btn" data-act="forget">Forget host key</button>
+      <button class="btn danger" data-act="delete">Delete</button>
+    </div>
+
+    ${h.last_status === "error" ? `<div class="alert"><b>Last scan failed:</b> ${esc(h.last_error)}</div>` : ""}
+
+    <div class="panel">
+      <div class="panel-body facts">
+        <div><div class="k">Address</div><div class="v mono">${esc(h.username)}@${esc(h.address)}:${h.port}</div></div>
+        <div><div class="k">Operating system</div><div class="v">${esc(h.os_name || "—")}</div></div>
+        <div><div class="k">Package manager</div><div class="v">${esc(h.os_family || "—")}</div></div>
+        <div><div class="k">Kernel</div><div class="v mono">${esc(h.kernel || "—")} ${h.arch ? `<span class="muted">(${esc(h.arch)})</span>` : ""}</div></div>
+        <div><div class="k">Uptime (at last scan)</div><div class="v">${fmtUptime(h.uptime_seconds)}</div></div>
+        <div><div class="k">Reboot required</div><div class="v">${rebootBadge(h.reboot_required)}</div></div>
+        <div><div class="k">Last scan</div><div class="v">${fmtTime(h.last_scan)}</div></div>
+        <div><div class="k">Host key</div><div class="v mono" title="${esc(h.host_key)}">${h.host_key ? esc(h.host_key.split(" ")[0]) + " (pinned)" : "not pinned yet"}</div></div>
+      </div>
+    </div>
+
+    <div class="panel">
+      <div class="panel-head">
+        <h2>Pending updates</h2>
+        <span class="badge">${h.updates.length}</span>
+        ${h.security_count ? `<span class="badge bad">${h.security_count} security</span>` : ""}
+        <div class="spacer"></div>
+        <div class="bulkbar">
+          ${rebootSelect("host-reboot")}
+          <button class="btn small" data-act="scan" ${busy ? "disabled" : ""}>Scan now</button>
+          <button class="btn small" data-act="packages" ${busy || !state.selectedPkgs.size ? "disabled" : ""}>Patch selected (${state.selectedPkgs.size})</button>
+          <button class="btn small" data-act="security" ${busy || !h.security_count ? "disabled" : ""}>Patch security</button>
+          <button class="btn small primary" data-act="all" ${busy || !h.updates.length ? "disabled" : ""}>Patch all</button>
+        </div>
+      </div>
+      <div class="table-wrap">
+        ${h.updates.length ? `
+        <table>
+          <thead><tr>
+            <th class="check"><input type="checkbox" id="pkg-all"></th>
+            <th>Package</th><th>Installed</th><th>Available</th><th>Repository</th><th>Type</th>
+          </tr></thead>
+          <tbody>${h.updates.map(u => `<tr>
+            <td class="check"><input type="checkbox" data-pkg="${esc(u.package)}" ${state.selectedPkgs.has(u.package) ? "checked" : ""}></td>
+            <td><b class="mono">${esc(u.package)}</b>${u.arch ? ` <span class="muted">${esc(u.arch)}</span>` : ""}</td>
+            <td class="mono">${esc(u.current_version || "—")}</td>
+            <td class="mono">${esc(u.new_version || "—")}</td>
+            <td class="muted">${esc(u.repo)}</td>
+            <td>${u.security ? `<span class="badge bad">security</span>` : `<span class="badge">${u.kind === "patch" ? "patch" : "update"}</span>`}
+                ${u.advisory && u.advisory !== "security" ? `<span class="muted mono">${esc(u.advisory)}</span>` : ""}</td>
+          </tr>`).join("")}</tbody>
+        </table>` : `<div class="empty">${h.last_scan ? "No pending updates — this host is up to date." : "Not scanned yet."}</div>`}
+      </div>
+    </div>
+
+    <div class="panel">
+      <div class="panel-head"><h2>Recent jobs</h2></div>
+      <div class="table-wrap">${jobsTable(h.jobs, false)}</div>
+    </div>`;
+
+  if (rebootValue) $("#host-reboot").value = rebootValue;
+  bindJobLinks();
+
+  $("#pkg-all")?.addEventListener("change", e => {
+    $$("[data-pkg]").forEach(cb => { cb.checked = e.target.checked; e.target.checked ? state.selectedPkgs.add(cb.dataset.pkg) : state.selectedPkgs.delete(cb.dataset.pkg); });
+    updatePkgButton(busy);
+  });
+  $$("[data-pkg]").forEach(cb => cb.addEventListener("change", () => {
+    cb.checked ? state.selectedPkgs.add(cb.dataset.pkg) : state.selectedPkgs.delete(cb.dataset.pkg);
+    updatePkgButton(busy);
+  }));
+  $$("[data-act]").forEach(b => b.addEventListener("click", () => hostAction(h, b.dataset.act)));
+}
+
+function updatePkgButton(busy) {
+  const b = $('[data-act="packages"]');
+  b.textContent = `Patch selected (${state.selectedPkgs.size})`;
+  b.disabled = busy || !state.selectedPkgs.size;
+}
+
+async function hostAction(h, act) {
+  try {
+    if (act === "edit") return hostForm(h);
+    if (act === "delete") {
+      if (!await confirmModal("Delete host", `Remove <b>${esc(h.name)}</b> and its history from don-patcher? Nothing is changed on the host itself.`, { confirmLabel: "Delete", danger: true })) return;
+      await api(`/api/hosts/${h.id}`, { method: "DELETE" });
+      toast("Host deleted");
+      location.hash = "#/";
+      return;
+    }
+    if (act === "forget") {
+      if (!await confirmModal("Forget host key", "The next connection will trust and pin whatever key the host presents. Only do this if you know the host was rebuilt or its SSH keys were regenerated.", { confirmLabel: "Forget key", danger: true })) return;
+      await api(`/api/hosts/${h.id}/forget-key`, { method: "POST" });
+      toast("Host key forgotten");
+    } else if (act === "scan") {
+      const { job_id } = await api(`/api/hosts/${h.id}/scan`, { method: "POST" });
+      showJob(job_id);
+    } else {
+      const reboot = $("#host-reboot").value;
+      const packages = act === "packages" ? [...state.selectedPkgs] : [];
+      const what = act === "all" ? `all <b>${h.updates.length}</b> pending updates`
+        : act === "security" ? `<b>${h.security_count}</b> security update(s)`
+        : `<b>${packages.length}</b> selected item(s)`;
+      if (!await confirmModal(`Patch ${h.name}`, `Apply ${what} to <b>${esc(h.name)}</b> (${esc(h.os_name)})?<br><br>Reboot: <b>${REBOOT_LABEL[reboot]}</b>.`, { confirmLabel: "Patch now", danger: true })) return;
+      const { job_id } = await api(`/api/hosts/${h.id}/patch`, { method: "POST", body: { mode: act, packages, reboot } });
+      state.selectedPkgs.clear();
+      showJob(job_id);
+    }
+    refreshHost(h.id, true);
+  } catch (e) {
+    toast(e.message, "bad");
+  }
+}
+
+// ------------------------------------------------------------------ jobs
+
+function jobsTable(jobs, showHost = true) {
+  if (!jobs.length) return `<div class="empty">No jobs yet.</div>`;
+  return `<table>
+    <thead><tr><th>#</th>${showHost ? "<th>Host</th>" : ""}<th>Type</th><th>Status</th><th>By</th><th>Created</th><th>Finished</th></tr></thead>
+    <tbody>${jobs.map(j => `<tr>
+      <td><a href="#" data-job="${j.id}">#${j.id}</a></td>
+      ${showHost ? `<td>${j.host_id ? `<a href="#/host/${j.host_id}">${esc(j.host_name)}</a>` : '<span class="muted">deleted</span>'}</td>` : ""}
+      <td>${j.kind === "patch" ? `Patch · ${esc(MODE_LABEL[j.mode] ?? j.mode)}` : "Scan"}</td>
+      <td>${jobBadge(j.status)}</td>
+      <td class="muted">${esc(j.created_by ?? "—")}</td>
+      <td class="nowrap" title="${esc(fmtTime(j.created))}">${ago(j.created)}</td>
+      <td class="nowrap">${j.finished ? fmtTime(j.finished) : "—"}</td>
+    </tr>`).join("")}</tbody>
+  </table>`;
+}
+
+function bindJobLinks() {
+  $$("[data-job]").forEach(a => a.addEventListener("click", e => { e.preventDefault(); showJob(+a.dataset.job); }));
+}
+
+async function renderJobs() {
+  $("#app").innerHTML = `
+    <div class="page-head"><h1>Jobs</h1><span class="sub">Most recent 200 scans and patch runs</span></div>
+    <div class="panel"><div class="table-wrap" id="jobs-table"><div class="empty">Loading…</div></div></div>`;
+  const refresh = async () => {
+    const jobs = await api("/api/jobs?limit=200");
+    if (!$("#jobs-table")) return;
+    $("#jobs-table").innerHTML = jobsTable(jobs);
+    bindJobLinks();
+  };
+  await refresh();
+  startRefresh(refresh, 5000);
+}
+
+// ------------------------------------------------------------------ settings
+
+async function renderSettings() {
+  const { public_key } = await api("/api/ssh-key");
+  $("#app").innerHTML = `
+    <div class="page-head"><h1>Settings</h1></div>
+    ${state.me.initial_password_pending ? `<div class="alert">You are still using the generated initial password. Change it below.</div>` : ""}
+    <div class="panel">
+      <div class="panel-head"><h2>SSH public key</h2><div class="spacer"></div><button class="btn small" id="copy-key">Copy</button></div>
+      <div class="panel-body">
+        <p>don-patcher connects to hosts over SSH with this key. Add it to <code>~/.ssh/authorized_keys</code> of the SSH user on every host you want to manage:</p>
+        <div class="keybox mono" id="pubkey">${esc(public_key)}</div>
+        <p>One-liner to run on each managed host (as root):</p>
+        <pre class="snippet mono" id="install-snippet"></pre>
+        <p>To use a non-root account instead, create it and give it passwordless sudo, e.g. <code>/etc/sudoers.d/don-patcher</code>:</p>
+        <pre class="snippet mono">don-patcher ALL=(root) NOPASSWD: ALL</pre>
+        <p class="muted">don-patcher pins each host's SSH key on first contact and refuses to connect if it later changes.</p>
+      </div>
+    </div>
+    <div class="panel">
+      <div class="panel-head"><h2>Change password</h2></div>
+      <div class="panel-body">
+        <form id="pw-form" class="narrow-form">
+          <label class="field"><span>Current password</span><input type="password" name="current" autocomplete="current-password" required></label>
+          <label class="field"><span>New password (min. 10 characters)</span><input type="password" name="new" minlength="10" autocomplete="new-password" required></label>
+          <label class="field"><span>Confirm new password</span><input type="password" name="confirm" minlength="10" autocomplete="new-password" required></label>
+          <div class="error-text" id="pw-error"></div>
+          <button class="btn primary">Change password</button>
+        </form>
+      </div>
+    </div>
+    <p class="muted">don-patcher v${esc(state.me.version)}</p>`;
+
+  $("#install-snippet").textContent =
+    `mkdir -p ~/.ssh && chmod 700 ~/.ssh && echo '${public_key}' >> ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys`;
+  $("#copy-key").addEventListener("click", async () => {
+    try { await navigator.clipboard.writeText(public_key); toast("Public key copied"); }
+    catch { toast("Copy failed — select the key manually", "bad"); }
+  });
+  $("#pw-form").addEventListener("submit", async e => {
+    e.preventDefault();
+    const f = new FormData(e.target);
+    if (f.get("new") !== f.get("confirm")) return ($("#pw-error").textContent = "New passwords do not match");
+    try {
+      await api("/api/password", { method: "POST", body: { current_password: f.get("current"), new_password: f.get("new") } });
+      state.me.initial_password_pending = false;
+      toast("Password changed");
+      renderSettings();
+    } catch (err) {
+      $("#pw-error").textContent = err.message;
+    }
+  });
+}
+
+// ------------------------------------------------------------------ routing
+
+function refreshView() {
+  const route = location.hash.replace(/^#/, "") || "/";
+  if (route === "/") refreshDashboard().catch(() => {});
+  else if (route.startsWith("/host/")) refreshHost(+route.split("/")[2], true).catch(() => {});
+}
+
+async function router() {
+  if (!state.me) return;
+  stopRefresh();
+  closeModal();
+  const route = location.hash.replace(/^#/, "") || "/";
+  const section = route.startsWith("/jobs") ? "jobs" : route.startsWith("/settings") ? "settings" : "dashboard";
+  $$("[data-nav]").forEach(a => a.classList.toggle("active", a.dataset.nav === section));
+  try {
+    if (route.startsWith("/host/")) await renderHost(+route.split("/")[2]);
+    else if (section === "jobs") await renderJobs();
+    else if (section === "settings") await renderSettings();
+    else await renderDashboard();
+  } catch (e) {
+    if (e.status !== 401) toast(e.message, "bad");
+  }
+}
+
+async function boot() {
+  try {
+    state.me = await api("/api/me");
+  } catch {
+    return;
+  }
+  $("#topbar").classList.remove("hidden");
+  $("#whoami").textContent = state.me.user;
+  if (state.me.initial_password_pending && !location.hash.startsWith("#/settings")) {
+    toast("You are using the generated initial password — change it in Settings.");
+  }
+  router();
+}
+
+$("#logout").addEventListener("click", async () => {
+  await api("/api/logout", { method: "POST" }).catch(() => {});
+  state.me = null;
+  showLogin();
+});
+window.addEventListener("hashchange", router);
+boot();
