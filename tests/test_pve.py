@@ -33,7 +33,9 @@ DATA = {
         guest(105, "corrupt"),
         guest(9000, "tmpl", template=True),
     ],
-    "jobs": [],
+    "jobs": [{"id": "backup-1", "enabled": True, "schedule": "02:00", "next_run": None, "storage": "pbs",
+              "mode": "snapshot", "selection": "All guests except 104", "retention": "keep-daily=7", "comment": None,
+              "node": None, "all": True, "exclude": "104", "vmids": None, "pool": None, "prune": {"keep-daily": "7"}}],
     "not_backed_up": [104],
     "storages": [
         {"key": "pbs", "storage": "pbs", "node": NODE, "nodes": [NODE], "type": "pbs", "shared": True,
@@ -216,8 +218,82 @@ def test_collect_against_canned_pvesh(monkeypatch):
     assert [s["storage"] for s in data["storages"]] == ["pbs"]  # inactive storage skipped
     assert data["backups"][0]["verification"] == "ok" and data["backups"][0]["shared"] is True
     assert data["jobs"][0]["selection"] == "All guests" and data["jobs"][0]["retention"] == "keep-daily=7"
+    assert data["jobs"][0]["all"] is True and data["jobs"][0]["prune"] == {"keep-daily": "7"}
     assert data["not_backed_up"] == [200]
     assert data["tasks"][0]["failures"] == {101: "no space left on device"}
     out = pve.summarize(json.loads(json.dumps(data)), now=real_now)
     status = {g["vmid"]: g["backup_status"] for g in out["guests"]}
     assert status == {101: "failed", 200: "never"}  # the run after the newest backup failed
+
+
+@pytest.mark.parametrize("schedule,hours", [
+    ("02:00", 24), ("daily", 24), ("weekly", 168), ("sun 03:00", 168), ("mon..fri 02:00", 72),
+    ("sat,sun 01:00", 144), ("mon,wed,fri 22:30", 72), ("*/6:00", 6), ("2,14:00", 12), ("8..18:00", 14),
+    ("*-*-01 02:00", 744), ("hourly", 1), ("", None), ("someday", None),
+])
+def test_schedule_interval(schedule, hours):
+    assert pve.schedule_interval_hours(schedule) == hours
+
+
+def test_retention_interval():
+    assert pve.retention_interval_hours({"keep-daily": "7", "keep-weekly": "4"}) == 24
+    assert pve.retention_interval_hours({"keep-weekly": "4", "keep-monthly": "6"}) == 168
+    assert pve.retention_interval_hours({"keep-last": "3"}) is None
+    assert pve.retention_interval_hours({"keep-daily": "0", "keep-monthly": "2"}) == 744
+
+
+def test_job_covers():
+    g = {"vmid": 101, "node": NODE, "pool": "games"}
+    assert pve.job_covers({"all": True, "exclude": "102, 103"}, g)
+    assert not pve.job_covers({"all": True, "exclude": "101"}, g)
+    assert pve.job_covers({"vmids": "100,101"}, g) and not pve.job_covers({"vmids": "1010"}, g)
+    assert pve.job_covers({"pool": "games"}, g) and not pve.job_covers({"pool": "web"}, g)
+    assert not pve.job_covers({"all": True, "node": "other-node"}, g)
+
+
+def job(id, schedule, selection, enabled=True, prune=None):
+    return {"id": id, "enabled": enabled, "schedule": schedule, "retention": "", "node": None,
+            "all": False, "exclude": None, "pool": None, "vmids": selection, "prune": prune or {}}
+
+
+def status_of(data, vmid):
+    g = next(g for g in pve.summarize(json.loads(json.dumps(data)), now=NOW)["guests"] if g["vmid"] == vmid)
+    return g["backup_status"], g
+
+
+def test_stale_threshold_follows_the_guests_job():
+    data = json.loads(json.dumps(DATA))
+    data["jobs"] = [job("daily", "02:00", "102"), job("weekly", "sun 03:00", "103"),
+                    job("off", "02:00", "105", enabled=False), job("odd", "someday", "101", prune={"keep-weekly": "4"})]
+    data["backups"] = [backup(102, 40), backup(103, 5 * 24), backup(105, 400), backup(101, 6 * 24)]
+    data["tasks"] = []
+
+    status, g = status_of(data, 102)  # daily job: 40h > 36h
+    assert status == "stale" and g["cadence"]["hours"] == 24 and g["stale_after_hours"] == 36
+
+    status, g = status_of(data, 103)  # weekly job: 5 days old is fine
+    assert status == "ok" and g["cadence"]["hours"] == 168 and g["stale_after_hours"] == 210
+
+    status, g = status_of(data, 105)  # only a disabled job: backups kept on purpose
+    assert status == "unscheduled" and g["in_job"] is False
+
+    status, g = status_of(data, 101)  # unparseable schedule falls back to retention (weekly)
+    assert status == "ok" and g["cadence"]["source"].startswith("retention")
+
+    s = pve.summarize(json.loads(json.dumps(data)), now=NOW)["summary"]
+    assert s["stale"] == 1 and s["ok"] == 2 and s["unscheduled"] == 2  # 104 and 105 aren't in an enabled job
+
+
+def test_most_frequent_covering_job_wins():
+    data = json.loads(json.dumps(DATA))
+    data["jobs"] = [job("weekly", "sun 03:00", "102"), job("daily", "02:00", "102")]
+    data["backups"], data["tasks"] = [backup(102, 3 * 24)], []
+    status, g = status_of(data, 102)
+    assert status == "stale" and g["cadence"]["job"] == "daily" and g["covering_jobs"] == ["weekly", "daily"]
+
+
+def test_inventory_cached_before_upgrade_uses_default_threshold():
+    data = json.loads(json.dumps(DATA))
+    data["jobs"] = [{"id": "backup-1", "enabled": True, "schedule": "02:00", "selection": "All guests"}]  # old format
+    status, g = status_of(data, 103)
+    assert status == "stale" and g["cadence"] is None and g["in_job"] is True  # falls back to PVE's not-backed-up list

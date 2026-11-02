@@ -723,8 +723,20 @@ async function renderSettings() {
 
 const BACKUP_STATUS = {
   ok: ["ok", "OK"], stale: ["warn", "Stale"], failed: ["bad", "Failed"], verify_failed: ["bad", "Verify failed"],
-  never: ["bad", "Never backed up"], template: ["", "Template"],
+  never: ["bad", "Never backed up"], template: ["", "Template"], unscheduled: ["", "Not scheduled"],
 };
+
+function fmtHours(h) {
+  if (h == null) return "—";
+  if (h < 1) return `${Math.round(h * 60)}m`;
+  return h < 48 ? `${Math.round(h)}h` : `${Math.round(h / 24)}d`;
+}
+
+function cadenceText(g) {
+  if (g.cadence) return `every ${fmtHours(g.cadence.hours)} · ${g.cadence.schedule ?? ""}`;
+  if (g.in_job === false) return "";
+  return `stale after ${fmtHours(g.stale_after_hours)} (default)`;
+}
 
 function fmtBytes(n) {
   if (n == null) return "—";
@@ -749,9 +761,13 @@ function pveJobLabel(p) {
 
 function backupBadge(g) {
   const [cls, label] = BACKUP_STATUS[g.backup_status] ?? ["", g.backup_status];
-  const title = g.failure ? `${g.failure.message} (${fmtEpoch(g.failure.time)})`
-    : g.latest_backup ? `Newest backup ${fmtEpoch(g.latest_backup.ctime)}` : "No backups found on any backup storage";
-  return `<span class="badge ${cls}" title="${esc(title)}">${label}${g.backup_status === "stale" ? ` (${Math.round(g.age_hours / 24)}d)` : ""}</span>`;
+  let title;
+  if (g.failure) title = `${g.failure.message} (${fmtEpoch(g.failure.time)})`;
+  else if (!g.latest_backup) title = "No backups found on any backup storage";
+  else if (g.backup_status === "unscheduled") title = "Backups are kept but no enabled job covers this guest, so their age isn't checked";
+  else title = `Newest backup is ${fmtHours(g.age_hours)} old; stale after ${fmtHours(g.stale_after_hours)}`
+    + (g.cadence ? ` (job runs every ${fmtHours(g.cadence.hours)}, from its ${g.cadence.source})` : " (default threshold)");
+  return `<span class="badge ${cls}" title="${esc(title)}">${label}${g.backup_status === "stale" ? ` (${fmtHours(g.age_hours)})` : ""}</span>`;
 }
 
 function taskBadge(status) {
@@ -831,7 +847,7 @@ async function refreshBackups() {
     <div class="cards">
       ${card("Guests", s.guests)}
       ${card("Backed up", s.ok, "ok")}
-      ${card(`Stale (>${entry.max_age_hours}h)`, s.stale, s.stale ? "warn" : "")}
+      ${card("Stale", s.stale, s.stale ? "warn" : "")}
       ${card("Failed", s.failed + s.verify_failed, s.failed + s.verify_failed ? "bad" : "")}
       ${card("Never backed up", s.never, s.never ? "bad" : "")}
       ${card("Not in a job", s.unscheduled, s.unscheduled ? "warn" : "")}
@@ -853,7 +869,8 @@ async function refreshBackups() {
           <td class="nowrap" title="${esc(fmtEpoch(g.latest_backup?.ctime))}">${g.latest_backup ? agoEpoch(g.latest_backup.ctime) : "—"}
             ${g.latest_backup ? `<div class="muted">${fmtBytes(g.latest_backup.size)} · ${esc(g.latest_backup.storage)}</div>` : ""}</td>
           <td>${backupBadge(g)}</td>
-          <td>${g.template ? "" : g.in_job === false ? `<span class="badge warn">Not scheduled</span>` : g.in_job ? `<span class="muted">Scheduled</span>` : "—"}</td>
+          <td>${g.template ? "" : g.in_job === false ? `<span class="badge warn">Not in a job</span>`
+            : `<span class="muted nowrap">${esc(cadenceText(g)) || "Scheduled"}</span>`}</td>
           <td>${g.backup_count}</td>
           <td>${g.snapshots.length ? `<span class="badge info">${g.snapshots.length}</span>` : "0"}</td>
           <td class="nowrap">${g.template ? "" : `<button class="btn small" data-backup-now="${g.vmid}">Back up now</button>`}

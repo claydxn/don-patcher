@@ -86,13 +86,145 @@ def _describe_job(job: dict) -> str:
     return f"Guests {job.get('vmid', '')}".strip()
 
 
-def _retention(job: dict) -> str:
+def _prune(job: dict) -> dict:
     prune = job.get("prune-backups")
-    if isinstance(prune, dict):
-        return ", ".join(f"{k}={v}" for k, v in prune.items())
+    if isinstance(prune, str):
+        prune = dict(part.split("=", 1) for part in prune.split(",") if "=" in part)
+    return prune or {}
+
+
+def _retention(job: dict) -> str:
+    prune = _prune(job)
     if prune:
-        return str(prune)
+        return ", ".join(f"{k}={v}" for k, v in prune.items())
     return f"keep {job['maxfiles']}" if job.get("maxfiles") else "storage default"
+
+
+# ---------------------------------------------------------------- expected backup cadence
+
+_DAYS = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
+_KEYWORDS = {"minutely": 1 / 60, "hourly": 1, "daily": 24, "weekly": 168, "monthly": 744, "quarterly": 2232,
+             "semiannually": 4392, "semi-annually": 4392, "yearly": 8784, "annually": 8784}
+_RETENTION_UNITS = (("keep-hourly", 1), ("keep-daily", 24), ("keep-weekly", 168), ("keep-monthly", 744),
+                    ("keep-yearly", 8784))
+
+
+def _max_cyclic_gap(values: list[int], period: int) -> int:
+    values = sorted(set(values))
+    if len(values) < 2:
+        return period
+    return max((b - a) % period or period for a, b in zip(values, values[1:] + values[:1]))
+
+
+def _parse_days(token: str) -> list[int] | None:
+    days = []
+    for part in token.split(","):
+        if ".." in part:
+            start, end = part.split("..", 1)
+            if start[:3] not in _DAYS or end[:3] not in _DAYS:
+                return None
+            i, j = _DAYS.index(start[:3]), _DAYS.index(end[:3])
+            days += [(i + k) % 7 for k in range((j - i) % 7 + 1)]
+        elif part[:3] in _DAYS:
+            days.append(_DAYS.index(part[:3]))
+        else:
+            return None
+    return days
+
+
+def _hour_gap(token: str | None) -> float | None:
+    """Longest gap in hours between runs within a day, from the time part of a calendar event."""
+    if not token:
+        return 24
+    hour = token.split(":")[0]
+    if hour == "*":
+        return 1
+    if "/" in hour:
+        step = hour.split("/", 1)[1]
+        return int(step) if step.isdigit() and int(step) > 0 else None
+    hours = []
+    for part in hour.split(","):
+        if ".." in part:
+            a, b = part.split("..", 1)
+            if not (a.isdigit() and b.isdigit()):
+                return None
+            hours += range(int(a), int(b) + 1)
+        elif part.isdigit():
+            hours.append(int(part))
+        else:
+            return None
+    return _max_cyclic_gap(hours, 24)
+
+
+def schedule_interval_hours(schedule: str | None) -> float | None:
+    """Longest expected gap between runs of a Proxmox calendar event, e.g. 'mon..fri 02:00' -> 72.
+
+    Returns None when the schedule can't be interpreted.
+    """
+    spec = (schedule or "").strip().lower()
+    if not spec:
+        return None
+    if spec in _KEYWORDS:
+        return _KEYWORDS[spec]
+    days, time_token = None, None
+    for token in spec.split():
+        if token[0].isalpha():
+            days = _parse_days(token)
+            if days is None:
+                return None
+        elif re.match(r"^[\d*]+-[\d*]+-?", token):
+            day_of_month = token.split("-")[-1]
+            if day_of_month != "*":
+                return 744  # pinned to days of the month: treat as monthly
+        else:
+            time_token = token
+    hour_gap = _hour_gap(time_token)
+    if hour_gap is None:
+        return None
+    if days is None or len(set(days)) == 7:
+        return hour_gap
+    return max(_max_cyclic_gap(days, 7) * 24, hour_gap)
+
+
+def retention_interval_hours(prune: dict | None) -> float | None:
+    """Finest retention unit in use, e.g. keep-weekly only -> weekly backups are expected."""
+    for key, hours in _RETENTION_UNITS:
+        try:
+            if int((prune or {}).get(key) or 0) > 0:
+                return hours
+        except ValueError:
+            continue
+    return None
+
+
+def stale_after_hours(interval: float) -> float:
+    """Allow one full interval plus some slack for long-running or slightly late jobs."""
+    return interval + max(12, interval * 0.25)
+
+
+def _ids(value) -> set[str]:
+    return {v.strip() for v in str(value or "").split(",") if v.strip()}
+
+
+def job_covers(job: dict, guest: dict) -> bool:
+    if job.get("node") and job["node"] != guest["node"]:
+        return False
+    if job.get("all"):
+        return str(guest["vmid"]) not in _ids(job.get("exclude"))
+    if job.get("pool"):
+        return guest.get("pool") == job["pool"]
+    return str(guest["vmid"]) in _ids(job.get("vmids"))
+
+
+def job_cadence(job: dict) -> tuple[float | None, str]:
+    """Expected hours between backups for a job, and where that figure came from."""
+    hours = schedule_interval_hours(job.get("schedule"))
+    if hours:
+        return hours, f"schedule {job.get('schedule')}"
+    hours = retention_interval_hours(job.get("prune"))
+    if hours:
+        return hours, f"retention {job.get('retention')}"
+    return None, "default"
 
 
 async def collect(host: dict) -> dict:
@@ -193,7 +325,7 @@ async def collect(host: dict) -> dict:
         "ssh_node": hostname.strip(),
         "nodes": online,
         "guests": [{"vmid": g["vmid"], "name": g.get("name") or "", "type": g["type"], "node": g["node"],
-                    "status": g.get("status"), "template": bool(g.get("template")),
+                    "status": g.get("status"), "template": bool(g.get("template")), "pool": g.get("pool"),
                     "snapshots": [{"name": s["name"], "description": (s.get("description") or "").strip(),
                                    "snaptime": s.get("snaptime"), "parent": s.get("parent"),
                                    "vmstate": bool(s.get("vmstate"))} for s in snaps],
@@ -202,7 +334,9 @@ async def collect(host: dict) -> dict:
         "jobs": [{"id": j.get("id"), "enabled": bool(j.get("enabled", 1)), "schedule": j.get("schedule") or
                   " ".join(filter(None, [j.get("dow"), j.get("starttime")])), "next_run": j.get("next-run"),
                   "storage": j.get("storage"), "mode": j.get("mode", "snapshot"), "selection": _describe_job(j),
-                  "retention": _retention(j), "comment": j.get("comment"), "node": j.get("node")} for j in jobs or []],
+                  "retention": _retention(j), "comment": j.get("comment"), "node": j.get("node"),
+                  "all": bool(j.get("all")), "exclude": j.get("exclude"), "vmids": j.get("vmid"),
+                  "pool": j.get("pool"), "prune": _prune(j)} for j in jobs or []],
         "not_backed_up": None if not_backed is None else [int(g["vmid"]) for g in not_backed],
         "storages": list(storages.values()),
         "backups": backups,
@@ -270,6 +404,9 @@ def summarize(data: dict, now: float | None = None) -> dict:
             last_failure[int(vmid)] = {"time": t["endtime"], "message": message, "upid": t["upid"], "node": t["node"]}
 
     unscheduled = set(data["not_backed_up"] or [])
+    enabled_jobs = [j for j in data["jobs"] if j.get("enabled")]
+    # Inventories cached before job selections were recorded can't be matched to guests yet.
+    coverage_known = all("all" in j for j in data["jobs"])
     guests, counts = [], defaultdict(int)
     for g in sorted(data["guests"], key=lambda g: g["vmid"]):
         vmid = g["vmid"]
@@ -278,6 +415,21 @@ def summarize(data: dict, now: float | None = None) -> dict:
         failure = last_failure.get(vmid)
         if failure and latest and (failure["time"] or 0) < (latest["ctime"] or 0):
             failure = None
+
+        covering = [j for j in enabled_jobs if job_covers(j, g)] if coverage_known else []
+        cadences = [(hours, source, j) for j in covering for hours, source in [job_cadence(j)] if hours]
+        if cadences:
+            interval, source, job = min(cadences, key=lambda c: c[0])
+            stale_after, cadence = stale_after_hours(interval), {"hours": interval, "source": source,
+                                                                 "job": job.get("id"), "schedule": job.get("schedule")}
+        else:
+            stale_after, cadence = max_age / 3600, None
+        if coverage_known:
+            in_job = bool(covering)
+        else:
+            in_job = None if data["not_backed_up"] is None else vmid not in unscheduled
+        age_hours = (now - latest["ctime"]) / 3600 if latest and latest.get("ctime") else None
+
         if g["template"]:
             status = "template"
         elif failure:
@@ -286,31 +438,40 @@ def summarize(data: dict, now: float | None = None) -> dict:
             status = "never"
         elif latest.get("verification") == "failed":
             status = "verify_failed"
-        elif now - (latest["ctime"] or 0) > max_age:
+        elif in_job is False:
+            # Backups exist but nothing schedules new ones: kept on purpose, so don't judge their age.
+            status = "unscheduled"
+        elif age_hours > stale_after:
             status = "stale"
         else:
             status = "ok"
-        in_job = None if data["not_backed_up"] is None else vmid not in unscheduled
         guests.append({**g, "backup_status": status, "latest_backup": latest, "backups": backups,
                        "backup_count": len(backups), "failure": failure, "in_job": in_job,
-                       "age_hours": round((now - latest["ctime"]) / 3600, 1) if latest and latest.get("ctime") else None})
+                       "covering_jobs": [j.get("id") for j in covering], "cadence": cadence,
+                       "stale_after_hours": round(stale_after, 1),
+                       "age_hours": round(age_hours, 1) if age_hours is not None else None})
         if not g["template"]:
             counts["guests"] += 1
-            counts[status] += 1
-            counts["unscheduled"] += in_job is False
+            counts[f"status_{status}"] += 1
+            counts["not_in_job"] += in_job is False
             counts["snapshots"] += len(g["snapshots"])
             counts["old_snapshots"] += sum((now - (s["snaptime"] or now)) > 7 * 86400 for s in g["snapshots"])
 
     return {
-        "summary": {k: counts[k] for k in ("guests", "ok", "stale", "failed", "verify_failed", "never",
-                                           "unscheduled", "snapshots", "old_snapshots")},
+        "summary": {
+            "guests": counts["guests"],
+            **{s: counts[f"status_{s}"] for s in ("ok", "stale", "failed", "verify_failed", "never")},
+            "unscheduled": counts["not_in_job"],
+            "snapshots": counts["snapshots"],
+            "old_snapshots": counts["old_snapshots"],
+        },
+        "default_stale_hours": config.BACKUP_MAX_AGE_HOURS,
         "ssh_node": data["ssh_node"],
         "nodes": data["nodes"],
         "guests": guests,
         "jobs": data["jobs"],
         "storages": data["storages"],
         "tasks": data["tasks"][:25],
-        "max_age_hours": config.BACKUP_MAX_AGE_HOURS,
     }
 
 
