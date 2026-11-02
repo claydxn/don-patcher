@@ -11,7 +11,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from starlette.middleware.sessions import SessionMiddleware
 
-from . import __version__, auth, config, db, jobs, releases, ssh
+from . import __version__, auth, config, db, jobs, pve, releases, ssh
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 
@@ -90,6 +90,18 @@ class ReleaseUpgradeIn(BaseModel):
     target: str = Field(max_length=20)
     reboot: Literal["always", "never"] = "always"
     confirm: str = Field(max_length=100)
+    snapshot: bool = False
+
+
+class PveActionIn(BaseModel):
+    action: Literal["backup", "snapshot", "delete_snapshot", "rollback", "delete_backup"]
+    vmid: int | None = None
+    storage: str | None = Field(None, max_length=100)
+    mode: Literal["snapshot", "suspend", "stop"] = "snapshot"
+    snapname: str | None = Field(None, max_length=40)
+    description: str | None = Field(None, max_length=200)
+    volid: str | None = Field(None, max_length=500)
+    confirm: str | None = Field(None, max_length=20)
 
 
 class BulkIn(BaseModel):
@@ -163,7 +175,7 @@ def _host_or_404(host_id: int) -> dict:
 
 
 def _busy_hosts() -> dict[int, str]:
-    rows = db.query("SELECT host_id, kind FROM jobs WHERE status IN ('queued', 'running') ORDER BY id")
+    rows = db.query("SELECT host_id, kind FROM jobs WHERE status IN ('queued', 'running') AND kind != 'pve' ORDER BY id")
     return {r["host_id"]: r["kind"] for r in rows}
 
 
@@ -195,6 +207,7 @@ async def get_host(host_id: int, user: str = Depends(current_user)):
     host["busy"] = _busy_hosts().get(host_id)
     host["release"] = releases.status_for(host)
     host["upgrade_plan"] = releases.upgrade_plan(host) if host["os_family"] else None
+    host["pve_guest"] = pve.find_guest(host)
     host["updates"] = db.query("SELECT * FROM updates WHERE host_id = ? ORDER BY security DESC, kind, package", (host_id,))
     host["jobs"] = db.query("SELECT id, kind, mode, status, created_by, created, finished FROM jobs "
                             "WHERE host_id = ? ORDER BY id DESC LIMIT 15", (host_id,))
@@ -259,8 +272,64 @@ async def release_upgrade(host_id: int, body: ReleaseUpgradeIn, user: str = Depe
         raise HTTPException(400, plan["reason"])
     if plan["target"] != body.target:
         raise HTTPException(409, f"The upgrade target is now {plan['target']}; reload the page")
-    job_id = jobs.enqueue(host_id, "release_upgrade", mode=plan["target"], reboot=body.reboot, user=user)
+    params = None
+    if body.snapshot:
+        guest = pve.find_guest(host)
+        if not guest:
+            raise HTTPException(400, "This host isn't matched to a Proxmox guest, so it can't be snapshotted")
+        snapname = f"pre-upgrade-{plan['target'].replace('.', '-')}-{db.now()[:16].replace(' ', '-').replace(':', '')}"
+        params = {"snapshot": {"pve_host_id": guest["pve_host_id"], "action": "snapshot", "node": guest["node"],
+                               "type": guest["type"], "vmid": guest["vmid"], "name": guest["name"],
+                               "snapname": snapname[:40],
+                               "description": f"don-patcher: before upgrade to {plan['target']}"}}
+    job_id = jobs.enqueue(host_id, "release_upgrade", mode=plan["target"], reboot=body.reboot, user=user,
+                          params=params)
     return {"job_id": job_id}
+
+
+# ---------------------------------------------------------------- Proxmox backups
+
+def _pve_host_or_404(host_id: int) -> dict:
+    host = _host_or_404(host_id)
+    if not pve.is_pve(host):
+        raise HTTPException(404, "Not a Proxmox VE host")
+    return host
+
+
+@app.get("/api/backups")
+async def backups(user: str = Depends(current_user)):
+    return pve.overview()
+
+
+@app.post("/api/backups/{host_id}/refresh")
+async def refresh_backups(host_id: int, user: str = Depends(current_user)):
+    _pve_host_or_404(host_id)
+    try:
+        await asyncio.wait_for(pve.refresh(host_id), timeout=180)
+    except asyncio.TimeoutError:
+        raise HTTPException(504, "Proxmox did not respond in time; the refresh continues in the background")
+    return {"ok": True}
+
+
+@app.post("/api/backups/{host_id}/action")
+async def backup_action(host_id: int, body: PveActionIn, user: str = Depends(current_user)):
+    _pve_host_or_404(host_id)
+    try:
+        params = pve.resolve_action(host_id, body.model_dump())
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    return {"job_id": jobs.enqueue(host_id, "pve", mode=params["action"], user=user, params=params)}
+
+
+@app.get("/api/backups/{host_id}/task-log")
+async def backup_task_log(host_id: int, upid: str, user: str = Depends(current_user)):
+    host = _pve_host_or_404(host_id)
+    try:
+        return {"lines": await pve.task_log(host, upid)}
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    except (ssh.SSHError, pve.PVEError) as exc:
+        raise HTTPException(502, str(exc))
 
 
 @app.post("/api/bulk")
@@ -284,7 +353,7 @@ async def bulk(body: BulkIn, user: str = Depends(current_user)):
 @app.get("/api/jobs")
 async def list_jobs(host_id: int | None = None, limit: int = 100, user: str = Depends(current_user)):
     sql = ("SELECT j.id, j.host_id, h.name AS host_name, j.kind, j.mode, j.reboot, j.status, j.created_by, "
-           "j.created, j.started, j.finished FROM jobs j LEFT JOIN hosts h ON h.id = j.host_id")
+           "j.created, j.started, j.finished, j.params FROM jobs j LEFT JOIN hosts h ON h.id = j.host_id")
     params: tuple = ()
     if host_id is not None:
         sql += " WHERE j.host_id = ?"

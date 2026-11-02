@@ -26,7 +26,11 @@ REBOOT_WAIT_TIMEOUT = float(os.environ.get("DON_PATCHER_REBOOT_WAIT", "600"))
 # Major release upgrades download and install far more, and Fedora applies them during the reboot.
 RELEASE_UPGRADE_TIMEOUT = float(os.environ.get("DON_PATCHER_RELEASE_UPGRADE_TIMEOUT", "10800"))
 RELEASE_UPGRADE_REBOOT_WAIT = float(os.environ.get("DON_PATCHER_RELEASE_UPGRADE_REBOOT_WAIT", "2700"))
-JOB_RETENTION_DAYS = int(os.environ.get("DON_PATCHER_JOB_RETENTION_DAYS", "90"))
+# A guest's newest backup older than this is reported as stale.
+BACKUP_MAX_AGE_HOURS = float(os.environ.get("DON_PATCHER_BACKUP_MAX_AGE_HOURS", "36"))
+# How often backup/snapshot data is re-read from Proxmox hosts.
+BACKUP_REFRESH_MINUTES = float(os.environ.get("DON_PATCHER_BACKUP_REFRESH_MINUTES", "15"))
+JOB_RETENTION_DAYS =int(os.environ.get("DON_PATCHER_JOB_RETENTION_DAYS", "90"))
 
 # Set to false only when serving plain HTTP (e.g. local development).
 COOKIE_SECURE = _env_bool("DON_PATCHER_COOKIE_SECURE", True)

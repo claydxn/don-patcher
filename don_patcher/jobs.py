@@ -4,10 +4,9 @@ import asyncio
 import json
 import logging
 import time
-from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 
-from . import config, db, distros, releases, ssh
+from . import config, db, distros, pve, releases, ssh
 
 log = logging.getLogger("don_patcher.jobs")
 
@@ -51,15 +50,16 @@ class JobLog:
 
 
 def enqueue(host_id: int, kind: str, *, mode: str | None = None, packages: list[str] | None = None,
-            reboot: str = "never", user: str | None = None) -> int:
+            reboot: str = "never", user: str | None = None, params: dict | None = None) -> int:
     if kind == "scan":
         existing = db.one("SELECT id FROM jobs WHERE host_id = ? AND kind = 'scan' AND status IN ('queued', 'running')",
                           (host_id,))
         if existing:
             return existing["id"]
     job_id = db.execute(
-        "INSERT INTO jobs(host_id, kind, mode, packages, reboot, status, created_by) VALUES (?, ?, ?, ?, ?, 'queued', ?)",
-        (host_id, kind, mode, json.dumps(packages or []), reboot, user),
+        "INSERT INTO jobs(host_id, kind, mode, packages, reboot, status, created_by, params) "
+        "VALUES (?, ?, ?, ?, ?, 'queued', ?, ?)",
+        (host_id, kind, mode, json.dumps(packages or []), reboot, user, json.dumps(params) if params else None),
     )
     task = asyncio.create_task(_run(job_id))
     _tasks.add(task)
@@ -69,7 +69,9 @@ def enqueue(host_id: int, kind: str, *, mode: str | None = None, packages: list[
 
 async def _run(job_id: int) -> None:
     job = db.one("SELECT * FROM jobs WHERE id = ?", (job_id,))
-    lock = _host_locks.setdefault(job["host_id"], asyncio.Lock())
+    # Proxmox actions only go through its API, so they queue separately from patching that host.
+    lock_key = -job["host_id"] if job["kind"] == "pve" else job["host_id"]
+    lock = _host_locks.setdefault(lock_key, asyncio.Lock())
     # Take the per-host lock first so queued work for a busy host doesn't hold a parallelism slot.
     async with lock, _semaphore:
         db.execute("UPDATE jobs SET status = 'running', started = ? WHERE id = ?", (db.now(), job_id))
@@ -80,6 +82,8 @@ async def _run(job_id: int) -> None:
                 await scan_host(job["host_id"], jl)
             elif job["kind"] == "release_upgrade":
                 await release_upgrade_host(job["host_id"], job, jl)
+            elif job["kind"] == "pve":
+                await pve_action(job["host_id"], job, jl)
             else:
                 await patch_host(job["host_id"], job, jl)
             status = "success"
@@ -87,25 +91,12 @@ async def _run(job_id: int) -> None:
             jl.write("\n[cancelled]\n")
             raise
         except Exception as exc:
-            if not isinstance(exc, (ssh.SSHError, distros.UnsupportedOS, RuntimeError, ValueError)):
+            if not isinstance(exc, (ssh.SSHError, distros.UnsupportedOS, pve.PVEError, RuntimeError, ValueError)):
                 log.exception("Job %s failed", job_id)
             jl.write(f"\nERROR: {exc}\n")
         finally:
             jl.flush()
             db.execute("UPDATE jobs SET status = ?, finished = ? WHERE id = ?", (status, db.now(), job_id))
-
-
-@asynccontextmanager
-async def _session(host: dict):
-    conn, key = await ssh.connect(host)
-    try:
-        if not host.get("host_key") and key:
-            db.execute("UPDATE hosts SET host_key = ? WHERE id = ?", (key, host["id"]))
-            host["host_key"] = key
-        yield conn
-    finally:
-        conn.close()
-        await conn.wait_closed()
 
 
 def _get_host(host_id: int) -> dict:
@@ -120,7 +111,7 @@ async def scan_host(host_id: int, jl: JobLog) -> None:
     db.execute("UPDATE hosts SET last_attempt = ? WHERE id = ?", (db.now(), host_id))
     try:
         jl.write(f"Connecting to {host['username']}@{host['address']}:{host['port']}...\n")
-        async with _session(host) as conn:
+        async with ssh.session(host) as conn:
             run = dict(root=True, user=host["username"], timeout=config.SCAN_TIMEOUT)
             _, out, _ = await ssh.run(conn, distros.OS_PROBE, root=False, user=host["username"], timeout=60)
             info = distros.parse_probe(out)
@@ -170,6 +161,8 @@ async def scan_host(host_id: int, jl: JobLog) -> None:
                  f"security updates. Newest release: {rel['newest']}.\n")
     elif rel.get("upgrade_to"):
         jl.write(f"Release {rel['upgrade_to']} is available (current: {rel['cycle']}).\n")
+    if product == "proxmox-ve":
+        pve.refresh_soon(host_id)
 
 
 async def patch_host(host_id: int, job: dict, jl: JobLog) -> None:
@@ -201,7 +194,7 @@ async def patch_host(host_id: int, job: dict, jl: JobLog) -> None:
     label = {"all": "all updates", "security": "security updates", "packages": f"{len(selected)} selected item(s)"}[mode]
     jl.write(f"Applying {label} on {host['name']} ({host['os_name']})\n" + "-" * 60 + "\n")
 
-    async with _session(host) as conn:
+    async with ssh.session(host) as conn:
         run = dict(root=True, user=host["username"])
         code, out, _ = await ssh.run(conn, script, timeout=config.PATCH_TIMEOUT, on_output=jl.write, **run)
         if code != 0:
@@ -234,11 +227,18 @@ async def release_upgrade_host(host_id: int, job: dict, jl: JobLog) -> None:
         raise RuntimeError(f"The upgrade target changed from {job['mode']} to {plan['target']}; start the upgrade again")
     adapter = distros.adapter_for(host["os_family"], host["os_id"] or "")
     script, required_reboot = adapter.release_upgrade_script(plan)
+    snapshot = json.loads(job["params"] or "{}").get("snapshot")
 
     jl.write(f"Release upgrade of {host['name']}: {host['os_name']} -> {plan['target']}\n"
              "This is a major upgrade. If it fails part-way, use your snapshot or backup to recover.\n"
              + "-" * 60 + "\n")
-    async with _session(host) as conn:
+    if snapshot:
+        pve_host = _get_host(snapshot["pve_host_id"])
+        jl.write(f"Taking a Proxmox snapshot on {pve_host['name']} before upgrading...\n")
+        await pve.run_action(pve_host, snapshot, jl.write)
+        pve.refresh_soon(pve_host["id"])
+        jl.write("-" * 60 + "\n")
+    async with ssh.session(host) as conn:
         run = dict(root=True, user=host["username"])
         code, out, _ = await ssh.run(conn, script, timeout=config.RELEASE_UPGRADE_TIMEOUT, on_output=jl.write, **run)
         if code != 0:
@@ -257,12 +257,23 @@ async def release_upgrade_host(host_id: int, job: dict, jl: JobLog) -> None:
     await scan_host(host_id, jl)
 
 
+async def pve_action(host_id: int, job: dict, jl: JobLog) -> None:
+    host = _get_host(host_id)
+    try:
+        await pve.run_action(host, json.loads(job["params"]), jl.write)
+    except Exception:
+        pve.refresh_soon(host_id)
+        raise
+    jl.write("Refreshing Proxmox data...\n")
+    await pve.refresh(host_id)
+
+
 async def _wait_for_host(host: dict, jl: JobLog, timeout: float = config.REBOOT_WAIT_TIMEOUT) -> None:
     await asyncio.sleep(20)
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         try:
-            async with _session(host):
+            async with ssh.session(host):
                 jl.write("Host is back online.\n")
                 return
         except ssh.SSHError:
@@ -279,6 +290,7 @@ async def scheduler() -> None:
                 for row in db.query("SELECT id FROM hosts WHERE last_attempt IS NULL OR last_attempt < ?", (cutoff,)):
                     enqueue(row["id"], "scan", user="scheduler")
             await releases.refresh(releases.product_for(h)[0] for h in db.query("SELECT * FROM hosts"))
+            await pve.refresh_due()
             retention = (datetime.now(timezone.utc) - timedelta(days=config.JOB_RETENTION_DAYS)).strftime("%Y-%m-%d %H:%M:%S")
             db.execute("DELETE FROM jobs WHERE created < ? AND status NOT IN ('queued', 'running')", (retention,))
         except Exception:

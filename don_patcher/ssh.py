@@ -2,11 +2,12 @@ import asyncio
 import os
 import shlex
 from collections.abc import Callable
+from contextlib import asynccontextmanager
 from pathlib import Path
 
 import asyncssh
 
-from . import config
+from . import config, db
 
 
 class SSHError(Exception):
@@ -58,10 +59,25 @@ async def connect(host: dict) -> tuple[asyncssh.SSHClientConnection, str]:
         raise SSHError(f"SSH authentication failed for {host['username']}@{host['address']}: "
                        "is the don-patcher public key in authorized_keys?") from exc
     except (OSError, asyncio.TimeoutError, asyncssh.Error) as exc:
-        raise SSHError(f"Cannot connect to {host['address']}:{host['port']}: {exc or type(exc).__name__}") from exc
+        detail = str(exc) or ("timed out" if isinstance(exc, asyncio.TimeoutError) else type(exc).__name__)
+        raise SSHError(f"Cannot connect to {host['address']}:{host['port']}: {detail}") from exc
     key = conn.get_server_host_key()
     key_str = key.export_public_key().decode().strip() if key else ""
     return conn, key_str
+
+
+@asynccontextmanager
+async def session(host: dict):
+    """Connect to a host, pinning its SSH host key on first contact."""
+    conn, key = await connect(host)
+    try:
+        if not host.get("host_key") and key:
+            db.execute("UPDATE hosts SET host_key = ? WHERE id = ?", (key, host["id"]))
+            host["host_key"] = key
+        yield conn
+    finally:
+        conn.close()
+        await conn.wait_closed()
 
 
 def build_command(script: str, *, root: bool, user: str) -> str:

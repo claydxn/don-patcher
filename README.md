@@ -25,7 +25,14 @@ don-patcher is a self-hosted web app for monitoring and patching Linux servers. 
   | Fedora | `dnf system-upgrade`, with up to two releases per jump. It reboots to apply. |
   | openSUSE Leap | Minor versions only, e.g. 15.5 → 15.6. |
 
-  Proxmox VE, RHEL-family and SLES hosts show the recommended manual tool instead. Take a snapshot first.
+  Proxmox VE, RHEL-family and SLES hosts show the recommended manual tool instead. Take a snapshot first. If the host runs in a Proxmox guest, the upgrade dialog can take that snapshot for you.
+- **Proxmox backups:** add a Proxmox VE node as a host, with SSH user `root`, and the **Backups** page appears for it. It reads data with `pvesh`, so no API token is needed, and it covers the whole cluster.
+  - **Backup jobs:** schedule, next run, guests, storage, mode and retention.
+  - **Guests:** every guest's newest backup, how old it is and its size. Each guest's status is one of *OK*, *Stale* (older than 36 h by default), *Failed* (taken from the vzdump task logs), *Verify failed* (PBS) or *Never backed up*, plus a flag for guests that aren't in any backup job.
+  - **Storage:** usage per backup storage.
+  - **Recent runs:** each vzdump run with its full log.
+  - **Actions:** back up now, take, delete or roll back snapshots (rolling back asks you to type the guest ID), and delete individual backups (protected backups are refused).
+  - **Linked hosts:** managed hosts are matched to their Proxmox guest by IP or name. Their host page shows the guest's snapshots.
 - **Security:**
   - Each host's SSH key is pinned on first use and checked on every later connection.
   - The app has a login, with scrypt password hashing and login rate limiting.
@@ -108,6 +115,8 @@ Settings live in `/etc/don-patcher.env` inside the container. Restart with `syst
 | `DON_PATCHER_PATCH_TIMEOUT` | `3600` | Maximum seconds for a patch run |
 | `DON_PATCHER_REBOOT_WAIT` | `600` | Seconds to wait for a host to return after reboot |
 | `DON_PATCHER_JOB_RETENTION_DAYS` | `90` | Job history retention |
+| `DON_PATCHER_BACKUP_MAX_AGE_HOURS` | `36` | Newest backup older than this is flagged *Stale* |
+| `DON_PATCHER_BACKUP_REFRESH_MINUTES` | `15` | How often backup and snapshot data is re-read from Proxmox |
 | `DON_PATCHER_ADMIN_PASSWORD` | random | Initial admin password (first start only) |
 
 To use a real certificate, replace `/var/lib/don-patcher/tls.crt` and `tls.key` (owned by the `don-patcher` user), then restart.

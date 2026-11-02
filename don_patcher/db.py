@@ -67,9 +67,17 @@ CREATE TABLE IF NOT EXISTS jobs (
     created TEXT NOT NULL DEFAULT (datetime('now')),
     started TEXT,
     finished TEXT,
-    output TEXT NOT NULL DEFAULT ''
+    output TEXT NOT NULL DEFAULT '',
+    params TEXT
 );
 CREATE INDEX IF NOT EXISTS jobs_host ON jobs(host_id, id);
+
+CREATE TABLE IF NOT EXISTS pve_inventory (
+    host_id INTEGER PRIMARY KEY REFERENCES hosts(id) ON DELETE CASCADE,
+    collected TEXT,
+    data TEXT,
+    error TEXT
+);
 """
 
 # Columns added after the first release; created on existing databases at startup.
@@ -79,6 +87,9 @@ ADDED_COLUMNS = {
         "virt": "TEXT",
         "release_product": "TEXT",
         "release_version": "TEXT",
+    },
+    "jobs": {
+        "params": "TEXT",
     },
 }
 

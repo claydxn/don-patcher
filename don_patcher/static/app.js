@@ -458,6 +458,7 @@ async function refreshHost(id, initial) {
       </div>
     </div>
 
+    ${pveGuestPanel(h)}
     ${releaseUpgradePanel(h, busy)}
 
     <div class="panel">
@@ -549,6 +550,9 @@ function releaseUpgradeDialog(h) {
         keeping existing configuration files where they conflict. It can take a long time and may leave the host
         partly upgraded if something fails. Make sure you have a snapshot or backup.</div>
       <p>Reboot: <b>${plan.product === "fedora" || reboot === "always" ? "yes, when finished" : "no"}</b></p>
+      ${h.pve_guest ? `<label class="inline field"><input type="checkbox" name="snapshot" checked>
+        Take a Proxmox snapshot of ${guestLabel(h.pve_guest)} on ${esc(h.pve_guest.pve_host_name)} first</label>`
+        : `<p class="muted">Not matched to a Proxmox guest, so no automatic snapshot will be taken.</p>`}
       <label class="field"><span>Type <code>${esc(h.name)}</code> to confirm</span>
         <input name="confirm" autocomplete="off" required></label>
       <div class="error-text" id="upgrade-error"></div>
@@ -565,7 +569,8 @@ function releaseUpgradeDialog(h) {
     e.preventDefault();
     try {
       const { job_id } = await api(`/api/hosts/${h.id}/release-upgrade`, {
-        method: "POST", body: { target: plan.target, reboot, confirm: input.value.trim() },
+        method: "POST",
+        body: { target: plan.target, reboot, confirm: input.value.trim(), snapshot: !!$("#upgrade-form [name=snapshot]")?.checked },
       });
       showJob(job_id);
       refreshHost(h.id, true);
@@ -585,6 +590,7 @@ async function hostAction(h, act) {
   try {
     if (act === "edit") return hostForm(h);
     if (act === "release-upgrade") return releaseUpgradeDialog(h);
+    if (act === "pve-manage") return showGuest(h.pve_guest.pve_host_id, h.pve_guest.vmid);
     if (act === "delete") {
       if (!await confirmModal("Delete host", `Remove <b>${esc(h.name)}</b> and its history from don-patcher? Nothing is changed on the host itself.`, { confirmLabel: "Delete", danger: true })) return;
       await api(`/api/hosts/${h.id}`, { method: "DELETE" });
@@ -620,6 +626,7 @@ async function hostAction(h, act) {
 
 function jobLabel(j) {
   if (j.kind === "patch") return `Patch · ${MODE_LABEL[j.mode] ?? j.mode}`;
+  if (j.kind === "pve") return pveJobLabel(j.params ? JSON.parse(j.params) : { action: j.mode });
   if (j.kind === "release_upgrade") return `Release upgrade → ${j.mode}`;
   return "Scan";
 }
@@ -712,12 +719,335 @@ async function renderSettings() {
   });
 }
 
+// ------------------------------------------------------------------ Proxmox backups
+
+const BACKUP_STATUS = {
+  ok: ["ok", "OK"], stale: ["warn", "Stale"], failed: ["bad", "Failed"], verify_failed: ["bad", "Verify failed"],
+  never: ["bad", "Never backed up"], template: ["", "Template"],
+};
+
+function fmtBytes(n) {
+  if (n == null) return "—";
+  const units = ["B", "KB", "MB", "GB", "TB", "PB"];
+  let i = 0;
+  while (n >= 1024 && i < units.length - 1) { n /= 1024; i++; }
+  return `${n.toFixed(n >= 100 || i === 0 ? 0 : 1)} ${units[i]}`;
+}
+
+function fmtEpoch(sec) { return sec ? new Date(sec * 1000).toLocaleString() : "—"; }
+function agoEpoch(sec) { return sec ? ago(new Date(sec * 1000).toISOString().slice(0, 19).replace("T", " ")) : "never"; }
+function guestLabel(g) { return `${g.type === "lxc" ? "CT" : "VM"} ${g.vmid}`; }
+
+function pveJobLabel(p) {
+  const guest = p.vmid != null ? `${p.type === "qemu" ? "VM" : "CT"} ${p.vmid}` : "";
+  return {
+    backup: `Backup ${guest}`, snapshot: `Snapshot ${guest} · ${p.snapname ?? ""}`,
+    delete_snapshot: `Delete snapshot ${guest} · ${p.snapname ?? ""}`, rollback: `Rollback ${guest} · ${p.snapname ?? ""}`,
+    delete_backup: `Delete backup ${guest}`,
+  }[p.action] ?? `Proxmox ${p.action}`;
+}
+
+function backupBadge(g) {
+  const [cls, label] = BACKUP_STATUS[g.backup_status] ?? ["", g.backup_status];
+  const title = g.failure ? `${g.failure.message} (${fmtEpoch(g.failure.time)})`
+    : g.latest_backup ? `Newest backup ${fmtEpoch(g.latest_backup.ctime)}` : "No backups found on any backup storage";
+  return `<span class="badge ${cls}" title="${esc(title)}">${label}${g.backup_status === "stale" ? ` (${Math.round(g.age_hours / 24)}d)` : ""}</span>`;
+}
+
+function taskBadge(status) {
+  if (status == null) return `<span class="badge info"><span class="spin"></span> running</span>`;
+  if (status === "OK") return `<span class="badge ok">OK</span>`;
+  if (status.startsWith("WARNINGS")) return `<span class="badge warn">${esc(status)}</span>`;
+  return `<span class="badge bad" title="${esc(status)}">Failed</span>`;
+}
+
+let backupsData = [];
+let lastBackupsJson = "";
+
+async function renderBackups() {
+  $("#app").innerHTML = `
+    <div class="page-head">
+      <h1>Backups</h1><span class="sub" id="bk-sub"></span>
+      <div class="spacer"></div>
+      <div class="bulkbar" id="bk-hosts"></div>
+      <button class="btn" id="bk-refresh">Refresh from Proxmox</button>
+    </div>
+    <div id="bk-body"><div class="empty">Loading…</div></div>`;
+  $("#bk-refresh").addEventListener("click", async () => {
+    const entry = currentBackupEntry();
+    if (!entry) return;
+    const btn = $("#bk-refresh");
+    btn.disabled = true;
+    btn.innerHTML = `<span class="spin"></span> Refreshing…`;
+    try { await api(`/api/backups/${entry.host_id}/refresh`, { method: "POST" }); toast("Backup data refreshed"); }
+    catch (e) { toast(e.message, "bad"); }
+    btn.disabled = false;
+    btn.textContent = "Refresh from Proxmox";
+    lastBackupsJson = "";
+    refreshBackups();
+  });
+  lastBackupsJson = "";
+  await refreshBackups();
+  startRefresh(refreshBackups, 15000);
+}
+
+function currentBackupEntry() {
+  return backupsData.find(e => e.host_id === state.pveHostId) ?? backupsData[0];
+}
+
+async function refreshBackups() {
+  const data = await api("/api/backups");
+  if (!$("#bk-body")) return;
+  backupsData = data;
+  const json = JSON.stringify(data);
+  if (json === lastBackupsJson) return;
+  lastBackupsJson = json;
+
+  if (!data.length) {
+    $("#bk-body").innerHTML = `<div class="panel"><div class="empty">
+      No Proxmox VE hosts yet. Add your Proxmox node as a host (SSH user <code>root</code>) on the
+      <a href="#/">Dashboard</a>; once it has been scanned it is detected automatically and its backups appear here.</div></div>`;
+    return;
+  }
+  const entry = currentBackupEntry();
+  state.pveHostId = entry.host_id;
+  $("#bk-hosts").innerHTML = data.length > 1 ? data.map(e =>
+    `<button class="btn small ${e.host_id === entry.host_id ? "primary" : ""}" data-pve="${e.host_id}">${esc(e.host_name)}</button>`).join("") : "";
+  $$("[data-pve]").forEach(b => b.addEventListener("click", () => { state.pveHostId = +b.dataset.pve; lastBackupsJson = ""; refreshBackups(); }));
+  $("#bk-sub").textContent = entry.collected
+    ? `${entry.host_name} · nodes: ${(entry.nodes ?? []).join(", ")} · updated ${ago(entry.collected)}${entry.refreshing ? " (refreshing…)" : ""}`
+    : entry.refreshing ? `${entry.host_name} · collecting…` : entry.host_name;
+
+  const error = entry.error ? `<div class="alert bad"><b>Could not read Proxmox data:</b> ${esc(entry.error)}</div>` : "";
+  if (!entry.guests) {
+    $("#bk-body").innerHTML = error + `<div class="panel"><div class="empty">${entry.refreshing ? "Collecting data from Proxmox…" : "No data yet — click <b>Refresh from Proxmox</b>."}</div></div>`;
+    return;
+  }
+  const s = entry.summary;
+  const card = (label, value, cls = "") => `<div class="card ${cls}"><div class="label" title="${label}">${label}</div><div class="value">${value}</div></div>`;
+  const guests = entry.guests;
+
+  $("#bk-body").innerHTML = error + `
+    <div class="cards">
+      ${card("Guests", s.guests)}
+      ${card("Backed up", s.ok, "ok")}
+      ${card(`Stale (>${entry.max_age_hours}h)`, s.stale, s.stale ? "warn" : "")}
+      ${card("Failed", s.failed + s.verify_failed, s.failed + s.verify_failed ? "bad" : "")}
+      ${card("Never backed up", s.never, s.never ? "bad" : "")}
+      ${card("Not in a job", s.unscheduled, s.unscheduled ? "warn" : "")}
+      ${card("Snapshots", s.snapshots, s.old_snapshots ? "warn" : "")}
+    </div>
+
+    <div class="panel">
+      <div class="panel-head"><h2>Guests</h2><span class="badge">${guests.length}</span>
+        ${s.old_snapshots ? `<span class="muted">${s.old_snapshots} snapshot(s) older than 7 days</span>` : ""}</div>
+      <div class="table-wrap"><table>
+        <thead><tr><th>ID</th><th>Guest</th><th>State</th><th>Newest backup</th><th>Backup status</th>
+          <th>Schedule</th><th>Backups</th><th>Snapshots</th><th></th></tr></thead>
+        <tbody>${guests.map(g => `<tr>
+          <td class="mono">${g.vmid}</td>
+          <td><a href="#" data-guest="${g.vmid}"><b>${esc(g.name || "(unnamed)")}</b></a>
+            <span class="badge">${g.type === "lxc" ? "CT" : "VM"}</span>
+            <div class="muted">${esc(g.node)}${g.ips.length ? " · " + esc(g.ips.join(", ")) : ""}</div></td>
+          <td>${g.status === "running" ? `<span class="badge ok">running</span>` : `<span class="muted">${esc(g.status)}</span>`}</td>
+          <td class="nowrap" title="${esc(fmtEpoch(g.latest_backup?.ctime))}">${g.latest_backup ? agoEpoch(g.latest_backup.ctime) : "—"}
+            ${g.latest_backup ? `<div class="muted">${fmtBytes(g.latest_backup.size)} · ${esc(g.latest_backup.storage)}</div>` : ""}</td>
+          <td>${backupBadge(g)}</td>
+          <td>${g.template ? "" : g.in_job === false ? `<span class="badge warn">Not scheduled</span>` : g.in_job ? `<span class="muted">Scheduled</span>` : "—"}</td>
+          <td>${g.backup_count}</td>
+          <td>${g.snapshots.length ? `<span class="badge info">${g.snapshots.length}</span>` : "0"}</td>
+          <td class="nowrap">${g.template ? "" : `<button class="btn small" data-backup-now="${g.vmid}">Back up now</button>`}
+            <button class="btn small" data-guest="${g.vmid}">Manage</button></td>
+        </tr>`).join("")}</tbody>
+      </table></div>
+    </div>
+
+    <div class="panel">
+      <div class="panel-head"><h2>Backup jobs</h2><span class="badge">${entry.jobs.length}</span></div>
+      <div class="table-wrap">${entry.jobs.length ? `<table>
+        <thead><tr><th>Schedule</th><th>Next run</th><th>Guests</th><th>Storage</th><th>Mode</th><th>Retention</th><th>Status</th><th>Comment</th></tr></thead>
+        <tbody>${entry.jobs.map(j => `<tr>
+          <td class="mono">${esc(j.schedule)}</td>
+          <td class="nowrap">${j.enabled && j.next_run ? fmtEpoch(j.next_run) : "—"}</td>
+          <td>${esc(j.selection)}${j.node ? ` <span class="muted">(node ${esc(j.node)})</span>` : ""}</td>
+          <td>${esc(j.storage)}</td><td>${esc(j.mode)}</td>
+          <td class="muted">${esc(j.retention)}</td>
+          <td>${j.enabled ? `<span class="badge ok">Enabled</span>` : `<span class="badge">Disabled</span>`}</td>
+          <td class="muted">${esc(j.comment ?? "")}</td>
+        </tr>`).join("")}</tbody></table>` : `<div class="empty">No backup jobs configured in Datacenter → Backup.</div>`}</div>
+    </div>
+
+    <div class="panel">
+      <div class="panel-head"><h2>Backup storage</h2></div>
+      <div class="table-wrap"><table>
+        <thead><tr><th>Storage</th><th>Type</th><th>Nodes</th><th>Usage</th><th></th></tr></thead>
+        <tbody>${entry.storages.map(st => `<tr>
+          <td><b>${esc(st.storage)}</b></td><td>${esc(st.type)}${st.shared ? ` <span class="badge">shared</span>` : ""}</td>
+          <td class="muted">${esc(st.nodes.join(", "))}</td>
+          <td>${st.total ? `<progress class="meter ${st.used / st.total > 0.9 ? "bad" : st.used / st.total > 0.75 ? "warn" : ""}" value="${st.used}" max="${st.total}"></progress>` : ""}</td>
+          <td class="muted nowrap">${st.error ? `<span class="badge bad" title="${esc(st.error)}">error</span>` : st.total ? `${fmtBytes(st.used)} of ${fmtBytes(st.total)} (${Math.round(st.used / st.total * 100)}%)` : ""}</td>
+        </tr>`).join("")}</tbody>
+      </table></div>
+    </div>
+
+    <div class="panel">
+      <div class="panel-head"><h2>Recent backup runs</h2></div>
+      <div class="table-wrap">${entry.tasks.length ? `<table>
+        <thead><tr><th>Started</th><th>Node</th><th>Guests</th><th>Duration</th><th>Result</th><th></th></tr></thead>
+        <tbody>${entry.tasks.map(t => `<tr>
+          <td class="nowrap">${fmtEpoch(t.starttime)}</td><td>${esc(t.node)}</td>
+          <td>${t.vmid ?? (t.covered.length ? `${t.covered.length} guests` : `<span class="muted">job</span>`)}
+            ${Object.entries(t.failures).map(([v, m]) => `<div class="muted">${v}: ${esc(m)}</div>`).join("")}</td>
+          <td class="nowrap">${t.endtime ? `${Math.max(1, Math.round((t.endtime - t.starttime) / 60))} min` : "—"}</td>
+          <td>${taskBadge(t.status)}</td>
+          <td><button class="btn small" data-task-log="${esc(t.upid)}">Log</button></td>
+        </tr>`).join("")}</tbody></table>` : `<div class="empty">No backup runs found.</div>`}</div>
+    </div>`;
+
+  $$("#bk-body [data-guest]").forEach(el => el.addEventListener("click", e => { e.preventDefault(); showGuest(entry.host_id, +el.dataset.guest); }));
+  $$("#bk-body [data-backup-now]").forEach(el => el.addEventListener("click", () =>
+    backupNowDialog(entry, guests.find(g => g.vmid === +el.dataset.backupNow))));
+  $$("#bk-body [data-task-log]").forEach(el => el.addEventListener("click", () => showTaskLog(entry.host_id, el.dataset.taskLog)));
+}
+
+async function loadGuest(pveHostId, vmid) {
+  backupsData = await api("/api/backups");
+  const entry = backupsData.find(e => e.host_id === pveHostId);
+  const guest = entry?.guests?.find(g => g.vmid === vmid);
+  if (!guest) throw new Error("Guest not found in the Proxmox data; refresh and try again");
+  return [entry, guest];
+}
+
+async function pveAction(entry, body) {
+  const { job_id } = await api(`/api/backups/${entry.host_id}/action`, { method: "POST", body });
+  showJob(job_id);
+}
+
+async function showGuest(pveHostId, vmid) {
+  let entry, g;
+  try { [entry, g] = await loadGuest(pveHostId, vmid); } catch (e) { return toast(e.message, "bad"); }
+  const stamp = new Date().toISOString().slice(0, 16).replace(/[-:]/g, "").replace("T", "-");
+  openModal(`${guestLabel(g)} — ${g.name}`, `
+    <div class="muted">${esc(entry.host_name)} · node ${esc(g.node)} · ${esc(g.status)}${g.ips.length ? " · " + esc(g.ips.join(", ")) : ""}</div>
+    ${g.failure ? `<div class="alert bad"><b>Last backup failed</b> ${fmtEpoch(g.failure.time)}: ${esc(g.failure.message)}</div>` : ""}
+    <h3>Snapshots</h3>
+    ${g.snapshots.length ? `<table><thead><tr><th>Name</th><th>Taken</th><th>Description</th><th></th></tr></thead><tbody>
+      ${g.snapshots.map(sn => `<tr><td class="mono">${esc(sn.name)}${sn.vmstate ? ` <span class="badge">RAM</span>` : ""}</td>
+        <td class="nowrap">${fmtEpoch(sn.snaptime)}</td><td class="muted">${esc(sn.description)}</td>
+        <td class="nowrap"><button class="btn small" data-rollback="${esc(sn.name)}">Roll back</button>
+          <button class="btn small danger" data-del-snap="${esc(sn.name)}">Delete</button></td></tr>`).join("")}
+    </tbody></table>` : `<p class="muted">No snapshots.</p>`}
+    <form id="snap-form" class="bulkbar">
+      <input name="snapname" value="snap-${stamp}" maxlength="40" required pattern="[A-Za-z][A-Za-z0-9_\\-]{1,39}" title="Start with a letter; letters, digits, - and _ only">
+      <input name="description" placeholder="Description (optional)" maxlength="200">
+      <button class="btn primary small">Take snapshot</button>
+    </form>
+    <h3>Backups (${g.backups.length})</h3>
+    ${g.backups.length ? `<div class="table-wrap"><table><thead><tr><th>Created</th><th>Storage</th><th>Size</th><th>Verified</th><th>Notes</th><th></th></tr></thead><tbody>
+      ${g.backups.map((b, i) => `<tr><td class="nowrap">${fmtEpoch(b.ctime)}</td><td>${esc(b.storage)}</td>
+        <td class="nowrap">${fmtBytes(b.size)}</td>
+        <td>${b.verification === "ok" ? `<span class="badge ok">ok</span>` : b.verification === "failed" ? `<span class="badge bad">failed</span>` : `<span class="muted">—</span>`}</td>
+        <td class="muted">${esc(b.notes ?? "")}${b.protected ? ` <span class="badge info">protected</span>` : ""}</td>
+        <td><button class="btn small danger" data-del-backup="${i}" ${b.protected ? "disabled title=\"Protected backups can't be deleted\"" : ""}>Delete</button></td></tr>`).join("")}
+    </tbody></table></div>` : `<p class="muted">No backups of this guest on any backup storage.</p>`}
+    <div class="modal-actions">${g.template ? "" : `<button class="btn primary" id="guest-backup-now">Back up now…</button>`}</div>`);
+
+  $("#snap-form").addEventListener("submit", async e => {
+    e.preventDefault();
+    const f = new FormData(e.target);
+    try { await pveAction(entry, { action: "snapshot", vmid: g.vmid, snapname: f.get("snapname").trim(), description: f.get("description").trim() }); }
+    catch (err) { toast(err.message, "bad"); }
+  });
+  $$("[data-del-snap]").forEach(b => b.addEventListener("click", async () => {
+    if (!await confirmModal("Delete snapshot", `Delete snapshot <b>${esc(b.dataset.delSnap)}</b> of ${guestLabel(g)} (${esc(g.name)})?`, { confirmLabel: "Delete", danger: true })) return;
+    try { await pveAction(entry, { action: "delete_snapshot", vmid: g.vmid, snapname: b.dataset.delSnap }); } catch (err) { toast(err.message, "bad"); }
+  }));
+  $$("[data-rollback]").forEach(b => b.addEventListener("click", () => rollbackDialog(entry, g, b.dataset.rollback)));
+  $$("[data-del-backup]").forEach(b => b.addEventListener("click", async () => {
+    const bk = g.backups[+b.dataset.delBackup];
+    if (!await confirmModal("Delete backup", `Permanently delete the backup of ${guestLabel(g)} from <b>${fmtEpoch(bk.ctime)}</b> on <b>${esc(bk.storage)}</b>?<br><br><span class="mono">${esc(bk.volid)}</span>`, { confirmLabel: "Delete backup", danger: true })) return;
+    try { await pveAction(entry, { action: "delete_backup", volid: bk.volid }); } catch (err) { toast(err.message, "bad"); }
+  }));
+  $("#guest-backup-now")?.addEventListener("click", () => backupNowDialog(entry, g));
+}
+
+function rollbackDialog(entry, g, snapname) {
+  openModal(`Roll back ${guestLabel(g)}`, `
+    <form id="rollback-form">
+      <div class="alert bad">Rolling back <b>${esc(g.name)}</b> to <b>${esc(snapname)}</b> discards every change made since
+        that snapshot was taken. ${g.type === "lxc" ? "The container is stopped during the rollback." : ""}</div>
+      <label class="field"><span>Type the guest ID <code>${g.vmid}</code> to confirm</span><input name="confirm" autocomplete="off" required></label>
+      <div class="error-text" id="rollback-error"></div>
+      <div class="modal-actions"><button type="button" class="btn" id="rollback-cancel">Cancel</button>
+        <button class="btn danger solid" id="rollback-go" disabled>Roll back</button></div>
+    </form>`, { narrow: true });
+  const input = $("#rollback-form [name=confirm]");
+  input.focus();
+  input.addEventListener("input", () => ($("#rollback-go").disabled = input.value.trim() !== String(g.vmid)));
+  $("#rollback-cancel").addEventListener("click", closeModal);
+  $("#rollback-form").addEventListener("submit", async e => {
+    e.preventDefault();
+    try { await pveAction(entry, { action: "rollback", vmid: g.vmid, snapname, confirm: input.value.trim() }); }
+    catch (err) { $("#rollback-error").textContent = err.message; }
+  });
+}
+
+function backupNowDialog(entry, g) {
+  const storages = entry.storages.filter(st => st.shared || st.node === g.node);
+  if (!storages.length) return toast(`No backup storage is available on node ${g.node}`, "bad");
+  const preferred = entry.jobs.find(j => j.enabled && storages.some(st => st.storage === j.storage))?.storage ?? storages[0].storage;
+  openModal(`Back up ${guestLabel(g)} — ${g.name}`, `
+    <form id="backup-form">
+      <label class="field"><span>Storage</span><select name="storage">${storages.map(st =>
+        `<option value="${esc(st.storage)}" ${st.storage === preferred ? "selected" : ""}>${esc(st.storage)} (${esc(st.type)}${st.total ? `, ${fmtBytes(st.avail)} free` : ""})</option>`).join("")}</select></label>
+      <label class="field"><span>Mode</span><select name="mode">
+        <option value="snapshot" selected>Snapshot (no downtime)</option>
+        <option value="suspend">Suspend</option>
+        <option value="stop">Stop (most consistent, brief downtime)</option></select></label>
+      <div class="modal-actions"><button type="button" class="btn" id="backup-cancel">Cancel</button>
+        <button class="btn primary">Start backup</button></div>
+    </form>`, { narrow: true });
+  $("#backup-cancel").addEventListener("click", closeModal);
+  $("#backup-form").addEventListener("submit", async e => {
+    e.preventDefault();
+    const f = new FormData(e.target);
+    try { await pveAction(entry, { action: "backup", vmid: g.vmid, storage: f.get("storage"), mode: f.get("mode") }); }
+    catch (err) { toast(err.message, "bad"); }
+  });
+}
+
+async function showTaskLog(pveHostId, upid) {
+  openModal("Backup run log", `<pre class="log" id="task-log">Loading…</pre>`);
+  try {
+    const { lines } = await api(`/api/backups/${pveHostId}/task-log?upid=${encodeURIComponent(upid)}`);
+    $("#task-log").textContent = lines.join("\n") || "(empty)";
+  } catch (e) {
+    $("#task-log").textContent = e.message;
+  }
+}
+
+function pveGuestPanel(h) {
+  const g = h.pve_guest;
+  if (!g) return "";
+  return `
+    <div class="panel">
+      <div class="panel-head"><h2>Proxmox</h2>
+        <span class="muted">${guestLabel(g)} on ${esc(g.pve_host_name)} (node ${esc(g.node)})</span>
+        <div class="spacer"></div>
+        <button class="btn small" data-act="pve-manage">Snapshots &amp; backups</button></div>
+      <div class="panel-body">${g.snapshots.length
+        ? `Snapshots: ${g.snapshots.map(sn => `<span class="badge info" title="${esc(fmtEpoch(sn.snaptime))}">${esc(sn.name)}</span>`).join(" ")}`
+        : `<span class="muted">No snapshots.</span>`}</div>
+    </div>`;
+}
+
 // ------------------------------------------------------------------ routing
 
 function refreshView() {
   const route = location.hash.replace(/^#/, "") || "/";
   if (route === "/") refreshDashboard().catch(() => {});
   else if (route.startsWith("/host/")) refreshHost(+route.split("/")[2], true).catch(() => {});
+  else if (route === "/backups") refreshBackups().catch(() => {});
 }
 
 async function router() {
@@ -725,11 +1055,13 @@ async function router() {
   stopRefresh();
   closeModal();
   const route = location.hash.replace(/^#/, "") || "/";
-  const section = route.startsWith("/jobs") ? "jobs" : route.startsWith("/settings") ? "settings" : "dashboard";
+  const section = route.startsWith("/jobs") ? "jobs" : route.startsWith("/settings") ? "settings"
+    : route.startsWith("/backups") ? "backups" : "dashboard";
   $$("[data-nav]").forEach(a => a.classList.toggle("active", a.dataset.nav === section));
   try {
     if (route.startsWith("/host/")) await renderHost(+route.split("/")[2]);
     else if (section === "jobs") await renderJobs();
+    else if (section === "backups") await renderBackups();
     else if (section === "settings") await renderSettings();
     else await renderDashboard();
   } catch (e) {
