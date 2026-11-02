@@ -15,6 +15,7 @@ don-patcher is a self-hosted web app for monitoring and patching Linux servers. 
 - **One-click patching:** patch all updates, security only, or selected packages. You can patch one host or many at once. The reboot options are never, if required, or always. After a reboot, don-patcher waits for the host to come back and re-scans it.
 - **Live job logs:** package-manager output streams into the browser. Job history is kept for 90 days.
 - **Scheduled scans:** every 6 hours by default.
+- **Release tracking:** flags hosts whose OS release is end of life, nearing end of life (within 90 days), or has a newer major release (Ubuntu LTS hosts are compared with the next LTS). It also recognises Proxmox VE nodes. Lifecycle data comes from [endoflife.date](https://endoflife.date), refreshed daily, so the container needs outbound HTTPS.
 - **Security:**
   - Each host's SSH key is pinned on first use and checked on every later connection.
   - The app has a login, with scrypt password hashing and login rate limiting.
@@ -44,7 +45,31 @@ don-patcher is a self-hosted web app for monitoring and patching Linux servers. 
    ```
 3. Open `https://<container-ip>:8443` and log in. Change the password under **Settings**.
 
-**Upgrading:** copy the new sources to the Proxmox host and run `bash deploy/proxmox-update-lxc.sh <CTID>`. The data in `/var/lib/don-patcher` is kept.
+### Upgrading
+
+Inside the container:
+```bash
+cd /root/don-patcher && git pull && bash deploy/install.sh
+```
+Or, from the Proxmox host: `bash deploy/proxmox-update-lxc.sh <CTID>`.
+
+Upgrades replace only the application code in `/opt/don-patcher`. Everything you've set up is kept, because it lives outside the git checkout:
+
+| What | Where |
+|---|---|
+| Users and passwords, hosts, pending updates, job history | `/var/lib/don-patcher/don_patcher.db` |
+| don-patcher's SSH key and pinned host keys | `/var/lib/don-patcher/id_ed25519*` (host keys are in the database) |
+| Session secret and TLS certificate | `/var/lib/don-patcher/secret.key`, `tls.crt`, `tls.key` |
+| Settings | `/etc/don-patcher.env` (only created if missing) |
+
+The admin account is only created when the database has no users, so a changed password is never reset. Before each upgrade, the installer also saves a copy of the database to `/var/lib/don-patcher/backups/` and keeps the 10 most recent. To roll back:
+```bash
+systemctl stop don-patcher
+cp /var/lib/don-patcher/backups/don_patcher-<timestamp>.db /var/lib/don-patcher/don_patcher.db
+rm -f /var/lib/don-patcher/don_patcher.db-wal /var/lib/don-patcher/don_patcher.db-shm
+chown don-patcher: /var/lib/don-patcher/don_patcher.db && systemctl start don-patcher
+```
+For full protection, include the container in your Proxmox backup jobs, or take a snapshot (`pct snapshot <CTID> pre-upgrade`) before upgrading.
 
 **Other machines:** `deploy/install.sh` works on any Debian or Ubuntu machine or VM.
 

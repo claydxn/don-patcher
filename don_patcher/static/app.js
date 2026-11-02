@@ -70,9 +70,31 @@ function statusBadge(h) {
   if (h.busy) return `<span class="badge info"><span class="spin"></span> ${h.busy === "scan" ? "Scanning" : "Patching"}</span>`;
   if (h.last_status === "error") return `<span class="badge bad" title="${esc(h.last_error)}">Error</span>`;
   if (!h.last_scan) return `<span class="badge">Not scanned</span>`;
+  if (h.release?.status === "eol") return `<span class="badge bad" title="${esc(releaseText(h.release))}">Unsupported release</span>`;
   if (h.security_count > 0) return `<span class="badge bad">Security updates</span>`;
   if (h.pending_count > 0) return `<span class="badge warn">Updates available</span>`;
+  if (h.last_warning) return `<span class="badge warn" title="${esc(h.last_warning)}">Warning</span>`;
   return `<span class="badge ok">Up to date</span>`;
+}
+
+function releaseText(r) {
+  if (!r || r.status === "unknown") return r?.note ?? "No lifecycle data for this release";
+  const name = r.cycle + (r.codename ? ` (${r.codename})` : "") + (r.lts ? " LTS" : "");
+  const parts = [r.status === "eol" ? `${name} is end of life${r.eol ? " since " + r.eol : ""}`
+    : r.eol ? `${name} supported until ${r.eol}` : `${name} supported`];
+  if (r.upgrade_to) parts.push(`${r.upgrade_to} available`);
+  return parts.join(" · ");
+}
+
+function releaseBadge(r) {
+  const tip = esc(releaseText(r));
+  switch (r?.status) {
+    case "eol": return `<span class="badge bad" title="${tip}">EOL${r.upgrade_to ? " → " + esc(r.upgrade_to) : ""}</span>`;
+    case "eol_soon": return `<span class="badge warn" title="${tip}">EOL in ${r.days_left}d</span>`;
+    case "upgrade": return `<span class="badge info" title="${tip}">${esc(r.upgrade_to)} available</span>`;
+    case "current": return `<span class="badge ok" title="${tip}">Latest</span>`;
+    default: return `<span class="muted" title="${tip}">—</span>`;
+  }
 }
 
 function rebootBadge(v) {
@@ -229,10 +251,10 @@ async function renderDashboard() {
         <table>
           <thead><tr>
             <th class="check"><input type="checkbox" id="check-all" title="Select all"></th>
-            <th>Host</th><th>OS</th><th>Kernel</th><th>Pending</th><th>Security</th>
+            <th>Host</th><th>OS</th><th>Release</th><th>Kernel</th><th>Pending</th><th>Security</th>
             <th>Reboot</th><th>Last scan</th><th>Status</th>
           </tr></thead>
-          <tbody id="host-rows"><tr><td colspan="9" class="empty">Loading…</td></tr></tbody>
+          <tbody id="host-rows"><tr><td colspan="10" class="empty">Loading…</td></tr></tbody>
         </table>
       </div>
     </div>`;
@@ -284,26 +306,29 @@ async function refreshDashboard() {
     card("Need updates", summary.needs_updates, summary.needs_updates ? "warn" : "") +
     card("Security updates", summary.security, summary.security ? "bad" : "") +
     card("Reboot required", summary.reboot_required, summary.reboot_required ? "warn" : "") +
+    card("Unsupported OS", summary.eol, summary.eol ? "bad" : summary.eol_soon ? "warn" : "") +
+    card("Release upgrades", summary.release_upgrades, summary.release_upgrades ? "warn" : "") +
     card("Errors", summary.errors, summary.errors ? "bad" : "");
 
   const q = state.filter.trim().toLowerCase();
   const shown = hosts.filter(h => !q || [h.name, h.address, h.os_name, h.group_name, h.os_family].some(v => (v ?? "").toLowerCase().includes(q)));
   if (!hosts.length) {
-    $("#host-rows").innerHTML = `<tr><td colspan="9" class="empty">No hosts yet. Add one with <b>+ Add host</b> — first copy the SSH key from <a href="#/settings">Settings</a>.</td></tr>`;
+    $("#host-rows").innerHTML = `<tr><td colspan="10" class="empty">No hosts yet. Add one with <b>+ Add host</b> — first copy the SSH key from <a href="#/settings">Settings</a>.</td></tr>`;
   } else if (!shown.length) {
-    $("#host-rows").innerHTML = `<tr><td colspan="9" class="empty">No hosts match the filter.</td></tr>`;
+    $("#host-rows").innerHTML = `<tr><td colspan="10" class="empty">No hosts match the filter.</td></tr>`;
   } else {
     let lastGroup = null;
     $("#host-rows").innerHTML = shown.map(h => {
       let groupRow = "";
       if (h.group_name !== lastGroup && hosts.some(x => x.group_name)) {
         lastGroup = h.group_name;
-        groupRow = `<tr><td colspan="9" class="muted"><b>${esc(h.group_name || "Ungrouped")}</b></td></tr>`;
+        groupRow = `<tr><td colspan="10" class="muted"><b>${esc(h.group_name || "Ungrouped")}</b></td></tr>`;
       }
       return groupRow + `<tr>
         <td class="check"><input type="checkbox" data-host="${h.id}" ${state.selectedHosts.has(h.id) ? "checked" : ""}></td>
         <td><a href="#/host/${h.id}"><b>${esc(h.name)}</b></a><div class="muted mono">${esc(h.username)}@${esc(h.address)}${h.port !== 22 ? ":" + h.port : ""}</div></td>
-        <td>${h.os_name ? esc(h.os_name) + ` <span class="badge">${esc(FAMILY_LABEL[h.os_family] ?? "")}</span>` : '<span class="muted">—</span>'}</td>
+        <td>${h.os_name ? esc(h.os_name) + ` <span class="badge">${esc(FAMILY_LABEL[h.os_family] ?? "")}</span>` : '<span class="muted">—</span>'}${h.virt ? ` <span class="badge" title="Virtualisation">${esc(h.virt)}</span>` : ""}</td>
+        <td>${releaseBadge(h.release)}</td>
         <td class="mono">${esc(h.kernel || "—")}</td>
         <td>${h.last_scan ? h.pending_count : "—"}</td>
         <td>${h.security_count ? `<span class="badge bad">${h.security_count}</span>` : h.last_scan ? "0" : "—"}</td>
@@ -411,13 +436,21 @@ async function refreshHost(id, initial) {
     </div>
 
     ${h.last_status === "error" ? `<div class="alert"><b>Last scan failed:</b> ${esc(h.last_error)}</div>` : ""}
+    ${h.release?.status === "eol" ? `<div class="alert bad"><b>Unsupported release:</b> ${esc(releaseText(h.release))}.
+      This host no longer receives security updates, so "no pending updates" does not mean it is secure.
+      ${h.release.hint ? `<br>${esc(h.release.hint)}` : ""}</div>` : ""}
+    ${h.release?.status === "eol_soon" ? `<div class="alert"><b>End of life soon:</b> ${esc(releaseText(h.release))}.
+      ${h.release.hint ? esc(h.release.hint) : ""}</div>` : ""}
+    ${h.last_warning ? `<div class="alert"><b>Last scan warnings:</b><br><span class="mono">${esc(h.last_warning).replace(/\n/g, "<br>")}</span></div>` : ""}
 
     <div class="panel">
       <div class="panel-body facts">
         <div><div class="k">Address</div><div class="v mono">${esc(h.username)}@${esc(h.address)}:${h.port}</div></div>
         <div><div class="k">Operating system</div><div class="v">${esc(h.os_name || "—")}</div></div>
+        <div><div class="k">Release support</div><div class="v">${releaseBadge(h.release)} ${esc(releaseText(h.release))}</div></div>
+        <div><div class="k">Newest release</div><div class="v">${esc(h.release?.newest ?? "—")}${h.release?.newest_lts && h.release.newest_lts !== h.release.newest ? ` <span class="muted">(latest LTS ${esc(h.release.newest_lts)})</span>` : ""}${h.release?.latest_point ? `<div class="muted">Latest point release of ${esc(h.release.cycle)}: ${esc(h.release.latest_point)}</div>` : ""}</div></div>
         <div><div class="k">Package manager</div><div class="v">${esc(h.os_family || "—")}</div></div>
-        <div><div class="k">Kernel</div><div class="v mono">${esc(h.kernel || "—")} ${h.arch ? `<span class="muted">(${esc(h.arch)})</span>` : ""}</div></div>
+        <div><div class="k">Kernel</div><div class="v mono">${esc(h.kernel || "—")} ${h.arch ? `<span class="muted">(${esc(h.arch)})</span>` : ""}</div>${h.virt === "lxc" ? `<div class="muted">LXC container: this is the Proxmox host's kernel</div>` : h.virt ? `<div class="muted">Virtualisation: ${esc(h.virt)}</div>` : ""}</div>
         <div><div class="k">Uptime (at last scan)</div><div class="v">${fmtUptime(h.uptime_seconds)}</div></div>
         <div><div class="k">Reboot required</div><div class="v">${rebootBadge(h.reboot_required)}</div></div>
         <div><div class="k">Last scan</div><div class="v">${fmtTime(h.last_scan)}</div></div>
@@ -455,7 +488,7 @@ async function refreshHost(id, initial) {
             <td>${u.security ? `<span class="badge bad">security</span>` : `<span class="badge">${u.kind === "patch" ? "patch" : "update"}</span>`}
                 ${u.advisory && u.advisory !== "security" ? `<span class="muted mono">${esc(u.advisory)}</span>` : ""}</td>
           </tr>`).join("")}</tbody>
-        </table>` : `<div class="empty">${h.last_scan ? "No pending updates — this host is up to date." : "Not scanned yet."}</div>`}
+        </table>` : `<div class="empty">${!h.last_scan ? "Not scanned yet." : h.release?.status === "eol" ? "No pending package updates — but this release is end of life, so none will arrive." : "No pending updates — this host is up to date."}</div>`}
       </div>
     </div>
 

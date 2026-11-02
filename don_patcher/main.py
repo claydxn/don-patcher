@@ -11,7 +11,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from starlette.middleware.sessions import SessionMiddleware
 
-from . import __version__, auth, config, db, jobs, ssh
+from . import __version__, auth, config, db, jobs, releases, ssh
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 
@@ -25,6 +25,7 @@ async def lifespan(app: FastAPI):
     auth.ensure_admin()
     ssh.ensure_client_key()
     jobs.init()
+    releases.load_cache()
     scheduler = asyncio.create_task(jobs.scheduler())
     yield
     scheduler.cancel()
@@ -158,13 +159,18 @@ def _busy_hosts() -> dict[int, str]:
     return {r["host_id"]: r["kind"] for r in rows}
 
 
-@app.get("/api/hosts")
-async def list_hosts(user: str = Depends(current_user)):
+def _all_hosts() -> list[dict]:
     busy = _busy_hosts()
     hosts = db.query("SELECT * FROM hosts ORDER BY group_name, name")
     for h in hosts:
         h["busy"] = busy.get(h["id"])
+        h["release"] = releases.status_for(h)
     return hosts
+
+
+@app.get("/api/hosts")
+async def list_hosts(user: str = Depends(current_user)):
+    return _all_hosts()
 
 
 @app.post("/api/hosts")
@@ -179,6 +185,7 @@ async def create_host(body: HostIn, user: str = Depends(current_user)):
 async def get_host(host_id: int, user: str = Depends(current_user)):
     host = _host_or_404(host_id)
     host["busy"] = _busy_hosts().get(host_id)
+    host["release"] = releases.status_for(host)
     host["updates"] = db.query("SELECT * FROM updates WHERE host_id = ? ORDER BY security DESC, kind, package", (host_id,))
     host["jobs"] = db.query("SELECT id, kind, mode, status, created_by, created, finished FROM jobs "
                             "WHERE host_id = ? ORDER BY id DESC LIMIT 15", (host_id,))
@@ -269,20 +276,27 @@ async def get_job(job_id: int, user: str = Depends(current_user)):
 
 @app.get("/api/summary")
 async def summary(user: str = Depends(current_user)):
-    row = db.one("""
-        SELECT COUNT(*) AS hosts,
-               SUM(last_status = 'ok' AND pending_count = 0 AND security_count = 0) AS up_to_date,
-               SUM(pending_count > 0 OR security_count > 0) AS needs_updates,
-               COALESCE(SUM(pending_count), 0) AS pending,
-               COALESCE(SUM(security_count), 0) AS security,
-               SUM(reboot_required = 'yes') AS reboot_required,
-               SUM(last_status = 'error') AS errors
-        FROM hosts""")
-    row = {k: v or 0 for k, v in row.items()}
-    row["families"] = db.query("SELECT os_family AS family, COUNT(*) AS count FROM hosts "
-                               "WHERE os_family IS NOT NULL GROUP BY os_family")
-    row["running_jobs"] = db.one("SELECT COUNT(*) AS n FROM jobs WHERE status IN ('queued', 'running')")["n"]
-    return row
+    hosts = _all_hosts()
+
+    def rel(h):
+        return h["release"]["status"]
+
+    def needs_updates(h):
+        return h["pending_count"] > 0 or h["security_count"] > 0
+
+    return {
+        "hosts": len(hosts),
+        "up_to_date": sum(h["last_status"] == "ok" and not needs_updates(h) and rel(h) != "eol" for h in hosts),
+        "needs_updates": sum(needs_updates(h) for h in hosts),
+        "pending": sum(h["pending_count"] for h in hosts),
+        "security": sum(h["security_count"] for h in hosts),
+        "reboot_required": sum(h["reboot_required"] == "yes" for h in hosts),
+        "errors": sum(h["last_status"] == "error" for h in hosts),
+        "eol": sum(rel(h) == "eol" for h in hosts),
+        "eol_soon": sum(rel(h) == "eol_soon" for h in hosts),
+        "release_upgrades": sum(bool(h["release"].get("upgrade_to")) for h in hosts),
+        "running_jobs": db.one("SELECT COUNT(*) AS n FROM jobs WHERE status IN ('queued', 'running')")["n"],
+    }
 
 
 @app.get("/api/ssh-key")

@@ -7,7 +7,7 @@ import time
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 
-from . import config, db, distros, ssh
+from . import config, db, distros, releases, ssh
 
 log = logging.getLogger("don_patcher.jobs")
 
@@ -130,9 +130,9 @@ async def scan_host(host_id: int, jl: JobLog) -> None:
             code, out, err = await ssh.run(conn, adapter.scan_script(), **run)
             if code != 0:
                 raise RuntimeError(ssh.sudo_hint(err) or f"Update check failed (exit {code}): {(err or out)[-800:].strip()}")
-            for line in err.splitlines():
-                if line.startswith("WARNING"):
-                    jl.write(line + "\n")
+            warnings = [line.removeprefix("WARNING: ") for line in err.splitlines() if line.startswith("WARNING")]
+            for warning in warnings:
+                jl.write(f"WARNING: {warning}\n")
             updates = adapter.parse_scan(out)
 
             _, out, err = await ssh.run(conn, adapter.reboot_script(), **run)
@@ -143,6 +143,8 @@ async def scan_host(host_id: int, jl: JobLog) -> None:
         raise
 
     security = sum(u["security"] for u in updates)
+    product = releases.PRODUCTS.get(info["release_product"])
+    await releases.refresh([product])
     with db.transaction() as conn:
         conn.execute("DELETE FROM updates WHERE host_id = ?", (host_id,))
         conn.executemany(
@@ -153,12 +155,19 @@ async def scan_host(host_id: int, jl: JobLog) -> None:
         conn.execute(
             "UPDATE hosts SET os_family = ?, os_id = ?, os_name = ?, os_version = ?, kernel = ?, arch = ?, "
             "uptime_seconds = ?, reboot_required = ?, pending_count = ?, security_count = ?, last_scan = ?, "
-            "last_status = 'ok', last_error = NULL WHERE id = ?",
+            "last_status = 'ok', last_error = NULL, last_warning = ?, virt = ?, release_product = ?, "
+            "release_version = ? WHERE id = ?",
             (family, info["os_id"], info["os_name"], info["os_version"], info["kernel"], info["arch"],
              info["uptime_seconds"], reboot, sum(1 for u in updates if u["kind"] == "package"), security,
-             db.now(), host_id),
+             db.now(), "\n".join(warnings) or None, info["virt"], product, info["release_version"], host_id),
         )
     jl.write(f"Found {len(updates)} pending update(s), {security} security. Reboot required: {reboot}.\n")
+    rel = releases.status_for(db.one("SELECT * FROM hosts WHERE id = ?", (host_id,)))
+    if rel["status"] == "eol":
+        jl.write(f"WARNING: {info['os_name']} is end of life ({rel['eol'] or 'date unknown'}) and no longer receives "
+                 f"security updates. Newest release: {rel['newest']}.\n")
+    elif rel.get("upgrade_to"):
+        jl.write(f"Release {rel['upgrade_to']} is available (current: {rel['cycle']}).\n")
 
 
 async def patch_host(host_id: int, job: dict, jl: JobLog) -> None:
@@ -235,6 +244,7 @@ async def scheduler() -> None:
                 cutoff = (datetime.now(timezone.utc) - timedelta(hours=config.SCAN_INTERVAL_HOURS)).strftime("%Y-%m-%d %H:%M:%S")
                 for row in db.query("SELECT id FROM hosts WHERE last_attempt IS NULL OR last_attempt < ?", (cutoff,)):
                     enqueue(row["id"], "scan", user="scheduler")
+            await releases.refresh(releases.product_for(h)[0] for h in db.query("SELECT * FROM hosts"))
             retention = (datetime.now(timezone.utc) - timedelta(days=config.JOB_RETENTION_DAYS)).strftime("%Y-%m-%d %H:%M:%S")
             db.execute("DELETE FROM jobs WHERE created < ? AND status NOT IN ('queued', 'running')", (retention,))
         except Exception:

@@ -16,6 +16,9 @@ cat /etc/os-release 2>/dev/null
 echo "__KERNEL__=$(uname -r)"
 echo "__ARCH__=$(uname -m)"
 echo "__UPTIME__=$(cut -d. -f1 /proc/uptime 2>/dev/null)"
+echo "__VIRT__=$(systemd-detect-virt 2>/dev/null)"
+command -v pveversion >/dev/null 2>&1 && echo "__PVE__=$(pveversion 2>/dev/null)"
+true
 """
 
 # Detach the reboot so the SSH command returns before the connection drops.
@@ -48,14 +51,26 @@ def parse_probe(text: str) -> dict:
         key, _, value = line.partition("=")
         info[key.strip()] = value.strip().strip('"').strip("'")
     uptime = info.get("__UPTIME__", "")
+    os_id = info.get("ID", "").lower()
+    os_name = info.get("PRETTY_NAME") or info.get("NAME") or "Unknown"
+    release_product, release_version = os_id, info.get("VERSION_ID", "")
+    # pveversion prints e.g. "pve-manager/8.2.4/faa83925c9641325 (running kernel: 6.8.12-1-pve)"
+    pve = re.match(r"pve-manager/([\d.]+)", info.get("__PVE__", ""))
+    if pve:
+        release_product, release_version = "proxmox-ve", pve.group(1)
+        os_name = f"Proxmox VE {pve.group(1)} ({os_name})"
+    virt = info.get("__VIRT__", "")
     return {
-        "os_id": info.get("ID", "").lower(),
+        "os_id": os_id,
         "id_like": info.get("ID_LIKE", "").lower().split(),
-        "os_name": info.get("PRETTY_NAME") or info.get("NAME") or "Unknown",
+        "os_name": os_name,
         "os_version": info.get("VERSION_ID", ""),
         "kernel": info.get("__KERNEL__", ""),
         "arch": info.get("__ARCH__", ""),
         "uptime_seconds": int(uptime) if uptime.isdigit() else None,
+        "virt": "" if virt == "none" else virt,
+        "release_product": release_product,
+        "release_version": release_version,
     }
 
 
@@ -141,7 +156,10 @@ class AptAdapter(Adapter):
     def scan_script(self) -> str:
         return (
             "export LC_ALL=C DEBIAN_FRONTEND=noninteractive\n"
-            "apt-get update -q >/dev/null 2>&1 || echo 'WARNING: apt-get update failed; results may be stale' >&2\n"
+            "if ! out=$(apt-get update -q 2>&1); then\n"
+            "  echo 'WARNING: apt-get update failed; results may be stale' >&2\n"
+            "  echo \"$out\" | grep -E '^(E|W): ' | head -n 5 | sed 's/^/WARNING: /' >&2\n"
+            "fi\n"
             "apt-get -s -o Debug::NoLocking=1 dist-upgrade\n"
         )
 

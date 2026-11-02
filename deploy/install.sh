@@ -53,6 +53,21 @@ EOF
   chmod 644 "$ENV_FILE"
 fi
 
+# All state (users, hosts, keys, history) lives in $DATA_DIR and is never removed by this script.
+# Snapshot the database before the new version starts and migrates it; keep the last 10.
+if [ -f "$DATA_DIR/don_patcher.db" ]; then
+  echo "==> Backing up database"
+  BACKUP_DIR="$DATA_DIR/backups"
+  install -d -o don-patcher -g don-patcher -m 700 "$BACKUP_DIR"
+  BACKUP="$BACKUP_DIR/don_patcher-$(date +%Y%m%d-%H%M%S).db"
+  # Run as the service user so SQLite never leaves root-owned WAL files behind.
+  runuser -u don-patcher -- "$APP_DIR/venv/bin/python" -c \
+    'import sqlite3, sys; src = sqlite3.connect(sys.argv[1]); dst = sqlite3.connect(sys.argv[2]); src.backup(dst); dst.close(); src.close()' \
+    "$DATA_DIR/don_patcher.db" "$BACKUP"
+  echo "    $BACKUP"
+  ls -1t "$BACKUP_DIR"/don_patcher-*.db | tail -n +11 | xargs -r rm -f
+fi
+
 cp "$SRC_DIR/deploy/don-patcher.service" /etc/systemd/system/don-patcher.service
 systemctl daemon-reload
 systemctl enable don-patcher >/dev/null 2>&1

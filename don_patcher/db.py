@@ -34,6 +34,10 @@ CREATE TABLE IF NOT EXISTS hosts (
     last_scan TEXT,
     last_status TEXT,
     last_error TEXT,
+    last_warning TEXT,
+    virt TEXT,
+    release_product TEXT,
+    release_version TEXT,
     created TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
@@ -68,6 +72,16 @@ CREATE TABLE IF NOT EXISTS jobs (
 CREATE INDEX IF NOT EXISTS jobs_host ON jobs(host_id, id);
 """
 
+# Columns added after the first release; created on existing databases at startup.
+ADDED_COLUMNS = {
+    "hosts": {
+        "last_warning": "TEXT",
+        "virt": "TEXT",
+        "release_product": "TEXT",
+        "release_version": "TEXT",
+    },
+}
+
 _lock = threading.RLock()
 _conn: sqlite3.Connection | None = None
 
@@ -85,6 +99,11 @@ def init() -> None:
     _conn.execute("PRAGMA journal_mode=WAL")
     _conn.execute("PRAGMA foreign_keys=ON")
     _conn.executescript(SCHEMA)
+    for table, columns in ADDED_COLUMNS.items():
+        existing = {row["name"] for row in _conn.execute(f"PRAGMA table_info({table})")}
+        for name, sql_type in columns.items():
+            if name not in existing:
+                _conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {sql_type}")
 
 
 def query(sql: str, params=()) -> list[dict]:
