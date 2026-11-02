@@ -67,7 +67,7 @@ const MODE_LABEL = { all: "All updates", security: "Security only", packages: "S
 const REBOOT_LABEL = { never: "No reboot", if_required: "Reboot if required", always: "Always reboot" };
 
 function statusBadge(h) {
-  if (h.busy) return `<span class="badge info"><span class="spin"></span> ${h.busy === "scan" ? "Scanning" : "Patching"}</span>`;
+  if (h.busy) return `<span class="badge info"><span class="spin"></span> ${{ scan: "Scanning", release_upgrade: "Upgrading release" }[h.busy] ?? "Patching"}</span>`;
   if (h.last_status === "error") return `<span class="badge bad" title="${esc(h.last_error)}">Error</span>`;
   if (!h.last_scan) return `<span class="badge">Not scanned</span>`;
   if (h.release?.status === "eol") return `<span class="badge bad" title="${esc(releaseText(h.release))}">Unsupported release</span>`;
@@ -171,7 +171,7 @@ async function showJob(jobId) {
     let job;
     try { job = await api(`/api/jobs/${jobId}`); } catch (e) { $("#job-log").textContent = e.message; return; }
     if ($("#modal").classList.contains("hidden")) return;
-    const kind = job.kind === "patch" ? `Patch · ${MODE_LABEL[job.mode] ?? job.mode} · ${REBOOT_LABEL[job.reboot] ?? ""}` : "Scan";
+    const kind = jobLabel(job) + (job.kind === "scan" ? "" : ` · ${REBOOT_LABEL[job.reboot] ?? ""}`);
     $("#modal-title").textContent = `Job #${job.id} — ${job.host_name ?? "deleted host"}`;
     $("#job-meta").innerHTML = `${jobBadge(job.status)} ${esc(kind)} · started by ${esc(job.created_by ?? "—")} · ${fmtTime(job.created)}<br><br>`;
     const log = $("#job-log");
@@ -299,7 +299,7 @@ async function refreshDashboard() {
   const ids = new Set(hosts.map(h => h.id));
   [...state.selectedHosts].forEach(id => ids.has(id) || state.selectedHosts.delete(id));
 
-  const card = (label, value, cls = "") => `<div class="card ${cls}"><div class="label">${label}</div><div class="value">${value}</div></div>`;
+  const card = (label, value, cls = "") => `<div class="card ${cls}"><div class="label" title="${label}">${label}</div><div class="value">${value}</div></div>`;
   $("#cards").innerHTML =
     card("Hosts", summary.hosts) +
     card("Up to date", summary.up_to_date, "ok") +
@@ -458,6 +458,8 @@ async function refreshHost(id, initial) {
       </div>
     </div>
 
+    ${releaseUpgradePanel(h, busy)}
+
     <div class="panel">
       <div class="panel-head">
         <h2>Pending updates</h2>
@@ -511,6 +513,68 @@ async function refreshHost(id, initial) {
   $$("[data-act]").forEach(b => b.addEventListener("click", () => hostAction(h, b.dataset.act)));
 }
 
+const PRODUCT_LABEL = { ubuntu: "Ubuntu", debian: "Debian", fedora: "Fedora", opensuse: "openSUSE Leap" };
+
+function releaseUpgradePanel(h, busy) {
+  const plan = h.upgrade_plan;
+  if (!plan || (!plan.available && !h.release?.upgrade_to && h.release?.status !== "eol")) return "";
+  const body = plan.available ? `
+      <p><b>${esc(PRODUCT_LABEL[plan.product] ?? plan.product)} ${esc(plan.current)} → ${esc(plan.target)}</b>
+        ${plan.note ? `<br><span class="muted">${esc(plan.note)}</span>` : ""}</p>
+      <p class="muted">Major upgrades can break services, change configuration defaults or fail part-way.
+        Take a snapshot or backup first${h.virt === "lxc" ? " (for this container, on the Proxmox host: <code>pct snapshot &lt;CTID&gt; pre-upgrade</code>)" : ""}.</p>
+      <div class="bulkbar">
+        ${plan.product === "fedora" ? `<span class="muted">Fedora applies the upgrade during a reboot.</span>` : `
+        <select id="upgrade-reboot" title="Reboot after the upgrade">
+          <option value="always" selected>Reboot when finished</option>
+          <option value="never">Don't reboot</option>
+        </select>`}
+        <button class="btn danger solid small" data-act="release-upgrade" ${busy ? "disabled" : ""}>Upgrade to ${esc(plan.target)}…</button>
+      </div>`
+    : `<p class="muted">${esc(plan.reason)}</p>`;
+  return `
+    <div class="panel">
+      <div class="panel-head"><h2>Release upgrade</h2>${releaseBadge(h.release)}</div>
+      <div class="panel-body">${body}</div>
+    </div>`;
+}
+
+function releaseUpgradeDialog(h) {
+  const plan = h.upgrade_plan;
+  const reboot = $("#upgrade-reboot")?.value ?? "always";
+  openModal(`Upgrade ${h.name} to ${plan.target}`, `
+    <form id="upgrade-form">
+      <div class="alert bad"><b>At your own risk.</b> This runs a major release upgrade of
+        <b>${esc(h.os_name)}</b> to <b>${esc(PRODUCT_LABEL[plan.product] ?? plan.product)} ${esc(plan.target)}</b> unattended,
+        keeping existing configuration files where they conflict. It can take a long time and may leave the host
+        partly upgraded if something fails. Make sure you have a snapshot or backup.</div>
+      <p>Reboot: <b>${plan.product === "fedora" || reboot === "always" ? "yes, when finished" : "no"}</b></p>
+      <label class="field"><span>Type <code>${esc(h.name)}</code> to confirm</span>
+        <input name="confirm" autocomplete="off" required></label>
+      <div class="error-text" id="upgrade-error"></div>
+      <div class="modal-actions">
+        <button type="button" class="btn" id="upgrade-cancel">Cancel</button>
+        <button class="btn danger solid" id="upgrade-go" disabled>Start release upgrade</button>
+      </div>
+    </form>`, { narrow: true });
+  const input = $("#upgrade-form [name=confirm]");
+  input.focus();
+  input.addEventListener("input", () => ($("#upgrade-go").disabled = input.value.trim() !== h.name));
+  $("#upgrade-cancel").addEventListener("click", closeModal);
+  $("#upgrade-form").addEventListener("submit", async e => {
+    e.preventDefault();
+    try {
+      const { job_id } = await api(`/api/hosts/${h.id}/release-upgrade`, {
+        method: "POST", body: { target: plan.target, reboot, confirm: input.value.trim() },
+      });
+      showJob(job_id);
+      refreshHost(h.id, true);
+    } catch (err) {
+      $("#upgrade-error").textContent = err.message;
+    }
+  });
+}
+
 function updatePkgButton(busy) {
   const b = $('[data-act="packages"]');
   b.textContent = `Patch selected (${state.selectedPkgs.size})`;
@@ -520,6 +584,7 @@ function updatePkgButton(busy) {
 async function hostAction(h, act) {
   try {
     if (act === "edit") return hostForm(h);
+    if (act === "release-upgrade") return releaseUpgradeDialog(h);
     if (act === "delete") {
       if (!await confirmModal("Delete host", `Remove <b>${esc(h.name)}</b> and its history from don-patcher? Nothing is changed on the host itself.`, { confirmLabel: "Delete", danger: true })) return;
       await api(`/api/hosts/${h.id}`, { method: "DELETE" });
@@ -553,6 +618,12 @@ async function hostAction(h, act) {
 
 // ------------------------------------------------------------------ jobs
 
+function jobLabel(j) {
+  if (j.kind === "patch") return `Patch · ${MODE_LABEL[j.mode] ?? j.mode}`;
+  if (j.kind === "release_upgrade") return `Release upgrade → ${j.mode}`;
+  return "Scan";
+}
+
 function jobsTable(jobs, showHost = true) {
   if (!jobs.length) return `<div class="empty">No jobs yet.</div>`;
   return `<table>
@@ -560,7 +631,7 @@ function jobsTable(jobs, showHost = true) {
     <tbody>${jobs.map(j => `<tr>
       <td><a href="#" data-job="${j.id}">#${j.id}</a></td>
       ${showHost ? `<td>${j.host_id ? `<a href="#/host/${j.host_id}">${esc(j.host_name)}</a>` : '<span class="muted">deleted</span>'}</td>` : ""}
-      <td>${j.kind === "patch" ? `Patch · ${esc(MODE_LABEL[j.mode] ?? j.mode)}` : "Scan"}</td>
+      <td>${esc(jobLabel(j))}</td>
       <td>${jobBadge(j.status)}</td>
       <td class="muted">${esc(j.created_by ?? "—")}</td>
       <td class="nowrap" title="${esc(fmtTime(j.created))}">${ago(j.created)}</td>

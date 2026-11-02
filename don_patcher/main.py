@@ -45,6 +45,8 @@ async def security_headers(request: Request, call_next):
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["Referrer-Policy"] = "no-referrer"
     response.headers["Content-Security-Policy"] = "default-src 'self'; style-src 'self'; script-src 'self'; frame-ancestors 'none'"
+    # Revalidate (cheap 304 via ETag) on every load so browsers pick up new UI after an upgrade.
+    response.headers.setdefault("Cache-Control", "no-cache")
     return response
 
 
@@ -82,6 +84,12 @@ class PatchIn(BaseModel):
     mode: Literal["all", "security", "packages"]
     packages: list[str] = Field(default_factory=list, max_length=2000)
     reboot: Reboot = "never"
+
+
+class ReleaseUpgradeIn(BaseModel):
+    target: str = Field(max_length=20)
+    reboot: Literal["always", "never"] = "always"
+    confirm: str = Field(max_length=100)
 
 
 class BulkIn(BaseModel):
@@ -186,6 +194,7 @@ async def get_host(host_id: int, user: str = Depends(current_user)):
     host = _host_or_404(host_id)
     host["busy"] = _busy_hosts().get(host_id)
     host["release"] = releases.status_for(host)
+    host["upgrade_plan"] = releases.upgrade_plan(host) if host["os_family"] else None
     host["updates"] = db.query("SELECT * FROM updates WHERE host_id = ? ORDER BY security DESC, kind, package", (host_id,))
     host["jobs"] = db.query("SELECT id, kind, mode, status, created_by, created, finished FROM jobs "
                             "WHERE host_id = ? ORDER BY id DESC LIMIT 15", (host_id,))
@@ -233,6 +242,24 @@ async def patch_host(host_id: int, body: PatchIn, user: str = Depends(current_us
     if body.mode == "packages" and not body.packages:
         raise HTTPException(400, "No packages selected")
     job_id = jobs.enqueue(host_id, "patch", mode=body.mode, packages=body.packages, reboot=body.reboot, user=user)
+    return {"job_id": job_id}
+
+
+@app.post("/api/hosts/{host_id}/release-upgrade")
+async def release_upgrade(host_id: int, body: ReleaseUpgradeIn, user: str = Depends(current_user)):
+    host = _host_or_404(host_id)
+    if body.confirm.strip() != host["name"]:
+        raise HTTPException(400, "Type the host name exactly to confirm the release upgrade")
+    if not host["os_family"]:
+        raise HTTPException(400, "Scan the host successfully before upgrading")
+    if _busy_hosts().get(host_id):
+        raise HTTPException(409, "Host has a job in progress")
+    plan = releases.upgrade_plan(host)
+    if not plan["available"]:
+        raise HTTPException(400, plan["reason"])
+    if plan["target"] != body.target:
+        raise HTTPException(409, f"The upgrade target is now {plan['target']}; reload the page")
+    job_id = jobs.enqueue(host_id, "release_upgrade", mode=plan["target"], reboot=body.reboot, user=user)
     return {"job_id": job_id}
 
 

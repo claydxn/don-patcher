@@ -78,6 +78,8 @@ async def _run(job_id: int) -> None:
         try:
             if job["kind"] == "scan":
                 await scan_host(job["host_id"], jl)
+            elif job["kind"] == "release_upgrade":
+                await release_upgrade_host(job["host_id"], job, jl)
             else:
                 await patch_host(job["host_id"], job, jl)
             status = "success"
@@ -223,9 +225,41 @@ async def patch_host(host_id: int, job: dict, jl: JobLog) -> None:
     await scan_host(host_id, jl)
 
 
-async def _wait_for_host(host: dict, jl: JobLog) -> None:
+async def release_upgrade_host(host_id: int, job: dict, jl: JobLog) -> None:
+    host = _get_host(host_id)
+    plan = releases.upgrade_plan(host)
+    if not plan["available"]:
+        raise RuntimeError(plan["reason"])
+    if plan["target"] != job["mode"]:
+        raise RuntimeError(f"The upgrade target changed from {job['mode']} to {plan['target']}; start the upgrade again")
+    adapter = distros.adapter_for(host["os_family"], host["os_id"] or "")
+    script, required_reboot = adapter.release_upgrade_script(plan)
+
+    jl.write(f"Release upgrade of {host['name']}: {host['os_name']} -> {plan['target']}\n"
+             "This is a major upgrade. If it fails part-way, use your snapshot or backup to recover.\n"
+             + "-" * 60 + "\n")
+    async with _session(host) as conn:
+        run = dict(root=True, user=host["username"])
+        code, out, _ = await ssh.run(conn, script, timeout=config.RELEASE_UPGRADE_TIMEOUT, on_output=jl.write, **run)
+        if code != 0:
+            raise RuntimeError(ssh.sudo_hint(out) or f"Release upgrade exited with code {code}")
+        jl.write("-" * 60 + "\n")
+        reboot_script = required_reboot or (distros.REBOOT_SCRIPT if job["reboot"] == "always" else None)
+        if reboot_script:
+            jl.write("Rebooting host to complete the upgrade...\n")
+            await ssh.run(conn, reboot_script, timeout=60, **run)
+        else:
+            jl.write("Upgrade finished. Reboot the host soon to load the new release's kernel and services.\n")
+
+    if reboot_script:
+        await _wait_for_host(host, jl, config.RELEASE_UPGRADE_REBOOT_WAIT)
+    jl.write("Re-scanning host...\n")
+    await scan_host(host_id, jl)
+
+
+async def _wait_for_host(host: dict, jl: JobLog, timeout: float = config.REBOOT_WAIT_TIMEOUT) -> None:
     await asyncio.sleep(20)
-    deadline = time.monotonic() + config.REBOOT_WAIT_TIMEOUT
+    deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         try:
             async with _session(host):
@@ -233,7 +267,7 @@ async def _wait_for_host(host: dict, jl: JobLog) -> None:
                 return
         except ssh.SSHError:
             await asyncio.sleep(10)
-    raise RuntimeError(f"Host did not come back within {int(config.REBOOT_WAIT_TIMEOUT)}s after reboot")
+    raise RuntimeError(f"Host did not come back within {int(timeout)}s after reboot")
 
 
 async def scheduler() -> None:

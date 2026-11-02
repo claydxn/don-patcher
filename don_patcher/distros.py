@@ -146,6 +146,31 @@ class Adapter:
     def patch_script(self, mode: str, packages: list[str], patches: list[str]) -> str:
         raise NotImplementedError
 
+    def release_upgrade_script(self, plan: dict) -> tuple[str, str | None]:
+        """Return (upgrade script, reboot script that must follow it or None)."""
+        raise UnsupportedOS(f"No release upgrade path for {plan.get('product')}")
+
+
+_RELEASE = re.compile(r"^[0-9][0-9.]*$")
+_CODENAME = re.compile(r"^[a-z]+$")
+
+_APT_PREAMBLE = (
+    "set -e\n"
+    "export LC_ALL=C DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a APT_LISTCHANGES_FRONTEND=none\n"
+    'OPTS="-y -o DPkg::Lock::Timeout=300 -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold"\n'
+    'BACKUP="/root/don-patcher-apt-backup-$(date +%Y%m%d-%H%M%S)"\n'
+    'mkdir -p "$BACKUP" && cp -a /etc/apt/sources.list /etc/apt/sources.list.d "$BACKUP"/ 2>/dev/null || true\n'
+    'echo ">>> APT sources backed up to $BACKUP"\n'
+    'SOURCES="/etc/apt/sources.list $(ls /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources 2>/dev/null || true)"\n'
+    ". /etc/os-release; BEFORE=\"$VERSION_ID\"\n"
+)
+
+_APT_VERIFY = (
+    '. /etc/os-release\n'
+    'if [ "$VERSION_ID" = "$BEFORE" ]; then echo ">>> Release is unchanged ($PRETTY_NAME)"; exit 1; fi\n'
+    'echo ">>> Upgraded to $PRETTY_NAME"\n'
+)
+
 
 class AptAdapter(Adapter):
     family = "apt"
@@ -196,6 +221,49 @@ class AptAdapter(Adapter):
             # full-upgrade (not plain upgrade) so new kernels and Proxmox VE updates install correctly.
             return script + "apt-get $OPTS full-upgrade\n"
         return script + f"apt-get $OPTS install --only-upgrade {_quote_all(packages)}\n"
+
+    def release_upgrade_script(self, plan: dict) -> tuple[str, str | None]:
+        if plan["product"] == "ubuntu":
+            return _APT_PREAMBLE + (
+                # End-of-life releases move to old-releases.ubuntu.com; point APT there if the archive is gone.
+                'if ! apt-get update; then\n'
+                '  echo ">>> Archive unavailable; switching sources to old-releases.ubuntu.com (end-of-life release)"\n'
+                "  for f in $SOURCES; do sed -i -E "
+                "'s#https?://([a-z]{2}\\.)?archive\\.ubuntu\\.com#http://old-releases.ubuntu.com#g; "
+                "s#https?://security\\.ubuntu\\.com#http://old-releases.ubuntu.com#g' \"$f\"; done\n"
+                "  apt-get update\n"
+                "fi\n"
+                'echo ">>> Bringing the current release fully up to date"\n'
+                "apt-get $OPTS full-upgrade\n"
+                "apt-get $OPTS install update-manager-core\n"
+                "[ -f /etc/update-manager/release-upgrades ] && "
+                "sed -i 's/^Prompt=never/Prompt=normal/' /etc/update-manager/release-upgrades\n"
+                'echo ">>> Running do-release-upgrade"\n'
+                "do-release-upgrade -f DistUpgradeViewNonInteractive\n"
+            ) + _APT_VERIFY, None
+
+        if plan["product"] == "debian":
+            codename = plan.get("codename") or ""
+            if not _CODENAME.match(codename):
+                raise ValueError(f"Invalid target codename {codename!r}")
+            return _APT_PREAMBLE + (
+                f"NEW={codename}\n"
+                'OLD="$VERSION_CODENAME"\n'
+                '[ -n "$OLD" ] || { echo "Cannot determine the current codename"; exit 1; }\n'
+                '[ "$OLD" != "$NEW" ] || { echo "Already on $NEW"; exit 1; }\n'
+                'echo ">>> Bringing $OLD fully up to date"\n'
+                "apt-get update\n"
+                "apt-get $OPTS full-upgrade\n"
+                'echo ">>> Switching APT sources from $OLD to $NEW"\n'
+                'for f in $SOURCES; do sed -i -E "s/\\b${OLD}\\b/${NEW}/g" "$f"; done\n'
+                "apt-get update\n"
+                'echo ">>> Minimal upgrade"\n'
+                "apt-get $OPTS upgrade --without-new-pkgs\n"
+                'echo ">>> Full upgrade"\n'
+                "apt-get $OPTS full-upgrade\n"
+            ) + _APT_VERIFY, None
+
+        return super().release_upgrade_script(plan)
 
 
 class DnfAdapter(Adapter):
@@ -276,6 +344,25 @@ class DnfAdapter(Adapter):
         if mode == "security":
             return script + "$PM -y upgrade --security\n"
         return script + f"$PM -y upgrade {_quote_all(packages)}\n"
+
+    def release_upgrade_script(self, plan: dict) -> tuple[str, str | None]:
+        if plan["product"] != "fedora":
+            return super().release_upgrade_script(plan)
+        target = plan["target"]
+        if not _RELEASE.match(target):
+            raise ValueError(f"Invalid target release {target!r}")
+        script = (
+            "set -e\nexport LC_ALL=C\n"
+            'echo ">>> Bringing the current release fully up to date"\n'
+            "dnf -y upgrade --refresh\n"
+            "dnf system-upgrade --help >/dev/null 2>&1 || dnf -y install dnf-plugin-system-upgrade\n"
+            f'echo ">>> Downloading Fedora {target}"\n'
+            f"dnf -y system-upgrade download --releasever={target}\n"
+            'echo ">>> Download complete; the upgrade is applied during the next reboot"\n'
+        )
+        # The offline upgrade runs during this reboot, so it is not optional.
+        reboot = "nohup sh -c 'sleep 3; dnf -y system-upgrade reboot' </dev/null >/dev/null 2>&1 &"
+        return script, reboot
 
 
 class ZypperAdapter(Adapter):
@@ -365,6 +452,26 @@ class ZypperAdapter(Adapter):
         if patches:
             lines.append(f"z install -t patch --auto-agree-with-licenses {_quote_all(patches)} || exit $?")
         return script + "\n".join(lines) + "\n"
+
+    def release_upgrade_script(self, plan: dict) -> tuple[str, str | None]:
+        if plan["product"] != "opensuse":
+            return super().release_upgrade_script(plan)
+        current, target = plan["current"], plan["target"]
+        if not (_RELEASE.match(current) and _RELEASE.match(target)):
+            raise ValueError("Invalid release version")
+        return self._RUN + (
+            'BACKUP="/root/don-patcher-zypp-backup-$(date +%Y%m%d-%H%M%S)"\n'
+            'mkdir -p "$BACKUP" && cp -a /etc/zypp/repos.d "$BACKUP"/\n'
+            'echo ">>> Repositories backed up to $BACKUP"\n'
+            'echo ">>> Bringing the current release fully up to date"\n'
+            "z update --auto-agree-with-licenses || exit $?\n"
+            f"sed -i 's/{re.escape(current)}/{target}/g' /etc/zypp/repos.d/*.repo\n"
+            f'echo ">>> Upgrading to openSUSE Leap {target}"\n'
+            f"zypper -n --releasever={target} refresh || exit $?\n"
+            f"z --releasever={target} dup --auto-agree-with-licenses --download-in-advance || exit $?\n"
+            f'. /etc/os-release; [ "$VERSION_ID" = "{target}" ] || {{ echo ">>> Release is unchanged"; exit 1; }}\n'
+            'echo ">>> Upgraded to $PRETTY_NAME"\n'
+        ), None
 
 
 ADAPTERS = {cls.family: cls for cls in (AptAdapter, DnfAdapter, ZypperAdapter)}

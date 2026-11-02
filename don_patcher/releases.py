@@ -123,6 +123,13 @@ def _match_cycle(releases: list[dict], version: str) -> dict | None:
     return None
 
 
+def _released(releases: list[dict], today: date) -> list[dict]:
+    """Releases already out, oldest first."""
+    out = [r for r in releases if (_to_date(r.get("releaseDate")) or date.max) <= today]
+    out.sort(key=lambda r: _to_date(r.get("releaseDate")))
+    return out
+
+
 def status_for(host: dict, today: date | None = None) -> dict:
     today = today or date.today()
     product, version = product_for(host)
@@ -136,8 +143,7 @@ def status_for(host: dict, today: date | None = None) -> dict:
     if not current:
         return {**unknown, "note": f"Version {version} not found in lifecycle data"}
 
-    released = [r for r in releases if (_to_date(r.get("releaseDate")) or date.max) <= today]
-    released.sort(key=lambda r: _to_date(r.get("releaseDate")))
+    released = _released(releases, today)
     newest = released[-1] if released else current
     lts_releases = [r for r in released if r.get("lts")]
     newest_lts = lts_releases[-1] if lts_releases else None
@@ -174,4 +180,59 @@ def status_for(host: dict, today: date | None = None) -> dict:
         "newest_lts": str(newest_lts["cycle"]) if newest_lts and product == "ubuntu" else None,
         "upgrade_to": upgrade_to,
         "hint": UPGRADE_HINTS.get(product) if (upgrade_to or status == "eol") else None,
+    }
+
+
+# Products with a scripted, single-command in-place upgrade path.
+AUTO_UPGRADE = {"ubuntu", "debian", "fedora", "opensuse"}
+
+
+def upgrade_plan(host: dict, today: date | None = None) -> dict:
+    """Work out whether a one-click release upgrade is possible and to which release.
+
+    Upgrades go one supported step at a time (Fedora may skip one release).
+    """
+    today = today or date.today()
+    status = status_for(host, today)
+    product = status["product"]
+    if status["status"] == "unknown":
+        return {"available": False, "reason": "No release lifecycle data for this host."}
+    released = _released(_cache[product]["releases"], today)
+    cycles = [str(r.get("cycle")) for r in released]
+    if status["cycle"] not in cycles or cycles[-1] == status["cycle"]:
+        return {"available": False, "reason": "Already on the newest release."}
+    if product not in AUTO_UPGRADE:
+        return {"available": False,
+                "reason": f"One-click release upgrades aren't supported for {product}. {UPGRADE_HINTS.get(product, '')}".strip()}
+
+    index = cycles.index(status["cycle"])
+    target = released[index + 1]
+    note = None
+    if product == "ubuntu":
+        if status["lts"]:
+            # LTS installs default to Prompt=lts and move straight to the next LTS.
+            target = next((r for r in released[index + 1:] if r.get("lts")), None)
+            if target is None:
+                return {"available": False, "reason": "Already on the newest LTS release."}
+        note = "do-release-upgrade moves one release per run; repeat until the host is current."
+    elif product == "fedora":
+        current_num = int(float(status["cycle"]))
+        candidates = [r for r in released[index + 1:] if int(float(r["cycle"])) <= current_num + 2]
+        target = candidates[-1] if candidates else target
+    elif product == "opensuse":
+        if str(target["cycle"]).split(".")[0] != status["cycle"].split(".")[0]:
+            return {"available": False,
+                    "reason": f"openSUSE Leap {status['cycle']} → {target['cycle']} is a major migration; "
+                              "use opensuse-migration-tool on the host."}
+
+    codename = (target.get("codename") or "").split()[0].lower() if target.get("codename") else None
+    if product == "debian" and not codename:
+        return {"available": False, "reason": "Unknown codename for the target Debian release."}
+    return {
+        "available": True,
+        "product": product,
+        "current": status["cycle"],
+        "target": str(target["cycle"]),
+        "codename": codename,
+        "note": note,
     }

@@ -24,6 +24,12 @@ def test_requires_login(client):
     assert client.get("/").status_code == 200
 
 
+def test_ui_files_are_revalidated(client):
+    # Without this, browsers keep serving the previous app.js after an upgrade.
+    for path in ("/", "/static/app.js", "/static/style.css"):
+        assert client.get(path).headers["cache-control"] == "no-cache"
+
+
 def test_bad_password(client):
     r = client.post("/api/login", json={"username": "admin", "password": "nope"}, headers=H)
     assert r.status_code == 401
@@ -72,3 +78,17 @@ def test_invalid_host_rejected(client):
     login(client)
     r = client.post("/api/hosts", json={"name": "x", "address": "bad host; rm -rf /"}, headers=H)
     assert r.status_code == 422
+
+
+def test_release_upgrade_requires_typed_confirmation(client):
+    login(client)
+    host_id = client.post("/api/hosts", json={"name": "confirm-me", "address": "127.0.0.1", "port": 1}, headers=H).json()["id"]
+    r = client.post(f"/api/hosts/{host_id}/release-upgrade", json={"target": "13", "confirm": "wrong"}, headers=H)
+    assert r.status_code == 400 and "Type the host name" in r.json()["detail"]
+    r = client.post(f"/api/hosts/{host_id}/release-upgrade", json={"target": "13", "confirm": "confirm-me"}, headers=H)
+    assert r.status_code in (400, 409)  # never scanned (or still scanning)
+    for _ in range(50):
+        if not client.get(f"/api/hosts/{host_id}").json()["busy"]:
+            break
+        time.sleep(0.1)
+    client.delete(f"/api/hosts/{host_id}", headers=H)

@@ -23,6 +23,9 @@ SSH_CONNECT_TIMEOUT = float(os.environ.get("DON_PATCHER_SSH_TIMEOUT", "15"))
 SCAN_TIMEOUT = float(os.environ.get("DON_PATCHER_SCAN_TIMEOUT", "900"))
 PATCH_TIMEOUT = float(os.environ.get("DON_PATCHER_PATCH_TIMEOUT", "3600"))
 REBOOT_WAIT_TIMEOUT = float(os.environ.get("DON_PATCHER_REBOOT_WAIT", "600"))
+# Major release upgrades download and install far more, and Fedora applies them during the reboot.
+RELEASE_UPGRADE_TIMEOUT = float(os.environ.get("DON_PATCHER_RELEASE_UPGRADE_TIMEOUT", "10800"))
+RELEASE_UPGRADE_REBOOT_WAIT = float(os.environ.get("DON_PATCHER_RELEASE_UPGRADE_REBOOT_WAIT", "2700"))
 JOB_RETENTION_DAYS = int(os.environ.get("DON_PATCHER_JOB_RETENTION_DAYS", "90"))
 
 # Set to false only when serving plain HTTP (e.g. local development).

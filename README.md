@@ -16,6 +16,16 @@ don-patcher is a self-hosted web app for monitoring and patching Linux servers. 
 - **Live job logs:** package-manager output streams into the browser. Job history is kept for 90 days.
 - **Scheduled scans:** every 6 hours by default.
 - **Release tracking:** flags hosts whose OS release is end of life, nearing end of life (within 90 days), or has a newer major release (Ubuntu LTS hosts are compared with the next LTS). It also recognises Proxmox VE nodes. Lifecycle data comes from [endoflife.date](https://endoflife.date), refreshed daily, so the container needs outbound HTTPS.
+- **One-click release upgrades (at your own risk):** from the host page, upgrade one release at a time. To confirm, you type the host name.
+
+  | Distro | Method |
+  |---|---|
+  | Ubuntu | `do-release-upgrade`. End-of-life releases are switched to old-releases first, and LTS hosts go to the next LTS. |
+  | Debian | Rewrites the APT codename, then does a minimal upgrade followed by a full upgrade. APT sources are backed up to `/root/don-patcher-apt-backup-*`. |
+  | Fedora | `dnf system-upgrade`, with up to two releases per jump. It reboots to apply. |
+  | openSUSE Leap | Minor versions only, e.g. 15.5 → 15.6. |
+
+  Proxmox VE, RHEL-family and SLES hosts show the recommended manual tool instead. Take a snapshot first.
 - **Security:**
   - Each host's SSH key is pinned on first use and checked on every later connection.
   - The app has a login, with scrypt password hashing and login rate limiting.
