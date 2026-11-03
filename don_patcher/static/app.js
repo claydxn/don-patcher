@@ -454,6 +454,9 @@ async function refreshHost(id, initial) {
         <div><div class="k">Uptime (at last scan)</div><div class="v">${fmtUptime(h.uptime_seconds)}</div></div>
         <div><div class="k">Reboot required</div><div class="v">${rebootBadge(h.reboot_required)}</div></div>
         <div><div class="k">Last scan</div><div class="v">${fmtTime(h.last_scan)}</div></div>
+        <div><div class="k">Patch schedule</div><div class="v">${h.schedules?.length
+          ? h.schedules.map(s => `<a href="#/schedules">${esc(s.name)}</a> <span class="muted">(${s.mode === "all" ? "all updates" : "security"}, next ${fmtTime(s.next_run)})</span>`).join("<br>")
+          : `<span class="muted">None</span> · <a href="#/schedules">set one up</a>`}</div></div>
         <div><div class="k">Host key</div><div class="v mono" title="${esc(h.host_key)}">${h.host_key ? esc(h.host_key.split(" ")[0]) + " (pinned)" : "not pinned yet"}</div></div>
       </div>
     </div>
@@ -1058,6 +1061,194 @@ function pveGuestPanel(h) {
     </div>`;
 }
 
+// ------------------------------------------------------------------ patch schedules
+
+const DAY_NAMES = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+const BROWSER_TZ = Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
+
+function daysText(days) {
+  const key = [...days].sort().join(",");
+  return { "0,1,2,3,4,5,6": "Every day", "0,1,2,3,4": "Weekdays", "5,6": "Weekends" }[key]
+    ?? days.map(d => DAY_NAMES[d]).join(", ");
+}
+
+function scheduleTarget(s) {
+  if (s.target_type === "group") return `Group <b>${esc(s.target_value || "Ungrouped")}</b> (${s.host_count})`;
+  if (s.target_type === "hosts") return `${s.host_count} selected host${s.host_count === 1 ? "" : "s"}`;
+  return `All hosts (${s.host_count})`;
+}
+
+function lastRunCell(s) {
+  if (s.missed) return `<span class="badge warn" title="don-patcher wasn't running at ${esc(fmtTime(s.missed))}">Missed</span>`;
+  if (!s.last_run) return `<span class="muted">Never</span>`;
+  const counts = s.last_jobs ?? {};
+  const parts = [
+    counts.success ? `<span class="badge ok">${counts.success} ok</span>` : "",
+    counts.failed ? `<span class="badge bad">${counts.failed} failed</span>` : "",
+    counts.running || counts.queued ? `<span class="badge info"><span class="spin"></span> ${(counts.running ?? 0) + (counts.queued ?? 0)} running</span>` : "",
+  ].join(" ");
+  return `<span class="nowrap" title="${esc(fmtTime(s.last_run))}">${ago(s.last_run)}</span>
+    ${s.last_trigger?.startsWith("run now") ? `<span class="muted">(run now)</span>` : ""}<div>${parts}</div>`;
+}
+
+let lastSchedulesJson = "";
+
+async function renderSchedules() {
+  $("#app").innerHTML = `
+    <div class="page-head">
+      <div><h1>Patch schedules</h1>
+        <div class="sub">Recurring package updates. Release upgrades are never scheduled; start those from a host's page.</div></div>
+      <div class="spacer"></div>
+      <button class="btn primary" id="new-schedule">+ New schedule</button>
+    </div>
+    <div class="panel"><div class="table-wrap" id="schedule-table"><div class="empty">Loading…</div></div></div>`;
+  $("#new-schedule").addEventListener("click", () => scheduleForm());
+  lastSchedulesJson = "";
+  await refreshSchedules();
+  startRefresh(refreshSchedules, 10000);
+}
+
+async function refreshSchedules() {
+  const list = await api("/api/schedules");
+  if (!$("#schedule-table")) return;
+  const json = JSON.stringify(list);
+  if (json === lastSchedulesJson) return;
+  lastSchedulesJson = json;
+  if (!list.length) {
+    $("#schedule-table").innerHTML = `<div class="empty">No schedules yet. Create one to keep hosts patched automatically,
+      e.g. security updates every night at 03:00.</div>`;
+    return;
+  }
+  $("#schedule-table").innerHTML = `<table>
+    <thead><tr><th>Name</th><th>When</th><th>Hosts</th><th>Updates</th><th>Reboot</th><th>Snapshot</th><th>Next run</th><th>Last run</th><th></th></tr></thead>
+    <tbody>${list.map(s => `<tr>
+      <td><b>${esc(s.name)}</b> ${s.enabled ? "" : `<span class="badge">Paused</span>`}</td>
+      <td>${esc(daysText(s.days))} at <b>${esc(s.time)}</b><div class="muted">${esc(s.timezone)}</div></td>
+      <td>${scheduleTarget(s)}</td>
+      <td>${s.mode === "all" ? "All updates" : "Security only"}</td>
+      <td>${esc(REBOOT_LABEL[s.reboot])}</td>
+      <td>${s.snapshot ? `Yes <span class="muted">(keep ${s.keep_snapshots})</span>` : `<span class="muted">No</span>`}</td>
+      <td class="nowrap">${s.enabled && s.next_run ? fmtTime(s.next_run) : "—"}</td>
+      <td>${lastRunCell(s)}</td>
+      <td class="nowrap">
+        <button class="btn small" data-sched-run="${s.id}">Run now</button>
+        <button class="btn small" data-sched-edit="${s.id}">Edit</button>
+        <button class="btn small danger" data-sched-del="${s.id}">Delete</button></td>
+    </tr>`).join("")}</tbody></table>`;
+
+  const byId = id => list.find(s => s.id === +id);
+  $$("[data-sched-edit]").forEach(b => b.addEventListener("click", () => scheduleForm(byId(b.dataset.schedEdit))));
+  $$("[data-sched-del]").forEach(b => b.addEventListener("click", async () => {
+    const s = byId(b.dataset.schedDel);
+    if (!await confirmModal("Delete schedule", `Delete the schedule <b>${esc(s.name)}</b>? Running jobs are not affected.`, { confirmLabel: "Delete", danger: true })) return;
+    try { await api(`/api/schedules/${s.id}`, { method: "DELETE" }); toast("Schedule deleted"); lastSchedulesJson = ""; refreshSchedules(); }
+    catch (e) { toast(e.message, "bad"); }
+  }));
+  $$("[data-sched-run]").forEach(b => b.addEventListener("click", async () => {
+    const s = byId(b.dataset.schedRun);
+    if (!await confirmModal(`Run ${s.name} now`, `Scan and apply <b>${s.mode === "all" ? "all updates" : "security updates"}</b> on
+      ${scheduleTarget(s)} now? Reboot: <b>${esc(REBOOT_LABEL[s.reboot])}</b>.`, { confirmLabel: "Run now", danger: true })) return;
+    try {
+      const { job_ids } = await api(`/api/schedules/${s.id}/run`, { method: "POST" });
+      toast(`Queued ${job_ids.length} patch job(s)`);
+      lastSchedulesJson = "";
+      refreshSchedules();
+    } catch (e) { toast(e.message, "bad"); }
+  }));
+}
+
+async function scheduleForm(s = null) {
+  const hosts = await api("/api/hosts");
+  const groups = [...new Set(hosts.map(h => h.group_name))].sort();
+  const v = s ?? { name: "", enabled: true, days: [0, 1, 2, 3, 4, 5, 6], time: "03:00", timezone: BROWSER_TZ,
+                   target_type: "all", target_value: "", mode: "security", reboot: "if_required", snapshot: false, keep_snapshots: 2 };
+  const selectedHosts = new Set(v.target_type === "hosts" ? String(v.target_value).split(",").map(Number) : []);
+  openModal(s ? `Edit ${s.name}` : "New patch schedule", `
+    <form id="sched-form">
+      <div class="field-row">
+        <label class="field"><span>Name</span><input name="name" required maxlength="100" value="${esc(v.name)}" placeholder="Nightly security updates"></label>
+        <label class="field inline"><input type="checkbox" name="enabled" ${v.enabled ? "checked" : ""}> Enabled</label>
+      </div>
+      <div class="field"><span class="label-text">Days</span>
+        <div class="chips">${DAY_NAMES.map((d, i) => `<label class="chip"><input type="checkbox" name="day" value="${i}" ${v.days.includes(i) ? "checked" : ""}>${d}</label>`).join("")}
+          <span class="spacer"></span>
+          <button type="button" class="btn small ghost" data-days="0,1,2,3,4,5,6">Every day</button>
+          <button type="button" class="btn small ghost" data-days="0,1,2,3,4">Weekdays</button>
+          <button type="button" class="btn small ghost" data-days="5,6">Weekends</button></div>
+      </div>
+      <div class="field-row">
+        <label class="field"><span>Time</span><input type="time" name="time" required value="${esc(v.time)}"></label>
+        <label class="field"><span>Time zone</span><input name="timezone" required list="tz-list" value="${esc(v.timezone)}">
+          <datalist id="tz-list">${[...new Set([BROWSER_TZ, "UTC", "Europe/London", "Europe/Dublin", "Europe/Paris", "America/New_York", "America/Los_Angeles"])]
+            .map(z => `<option value="${esc(z)}">`).join("")}</datalist></label>
+      </div>
+      <label class="field"><span>Hosts</span><select name="target_type">
+        <option value="all" ${v.target_type === "all" ? "selected" : ""}>All hosts (${hosts.length})</option>
+        <option value="group" ${v.target_type === "group" ? "selected" : ""}>A group</option>
+        <option value="hosts" ${v.target_type === "hosts" ? "selected" : ""}>Specific hosts</option></select></label>
+      <label class="field" id="sched-group"><span>Group</span><select name="group">${groups.map(g =>
+        `<option value="${esc(g)}" ${v.target_type === "group" && v.target_value === g ? "selected" : ""}>${esc(g || "Ungrouped")} (${hosts.filter(h => h.group_name === g).length})</option>`).join("")}</select></label>
+      <div class="field" id="sched-hosts"><span class="label-text">Hosts</span><div class="checklist">${hosts.map(h =>
+        `<label class="inline"><input type="checkbox" name="host" value="${h.id}" ${selectedHosts.has(h.id) ? "checked" : ""}>
+          ${esc(h.name)} <span class="muted">${esc(h.group_name)}</span></label>`).join("")}</div></div>
+      <div class="field-row">
+        <label class="field"><span>Updates</span><select name="mode">
+          <option value="security" ${v.mode === "security" ? "selected" : ""}>Security updates only</option>
+          <option value="all" ${v.mode === "all" ? "selected" : ""}>All package updates</option></select></label>
+        <label class="field"><span>Reboot</span><select name="reboot">${Object.entries(REBOOT_LABEL).map(([k, l]) =>
+          `<option value="${k}" ${v.reboot === k ? "selected" : ""}>${l}</option>`).join("")}</select></label>
+      </div>
+      <p class="muted">Each run scans first and skips hosts with nothing to install. Release upgrades are never applied.
+        Proxmox VE nodes and the host running don-patcher are patched but never rebooted by a schedule.</p>
+      <div class="field-row">
+        <label class="field inline"><input type="checkbox" name="snapshot" ${v.snapshot ? "checked" : ""}>
+          Take a Proxmox snapshot before patching (hosts matched to a Proxmox guest)</label>
+        <label class="field"><span>Keep automatic snapshots</span><input type="number" name="keep_snapshots" min="1" max="10" value="${v.keep_snapshots}"></label>
+      </div>
+      <div class="error-text" id="sched-error"></div>
+      <div class="modal-actions">
+        <button type="button" class="btn" id="sched-cancel">Cancel</button>
+        <button class="btn primary">${s ? "Save" : "Create schedule"}</button>
+      </div>
+    </form>`);
+
+  const form = $("#sched-form");
+  const syncTarget = () => {
+    const type = form.target_type.value;
+    $("#sched-group").classList.toggle("hidden", type !== "group");
+    $("#sched-hosts").classList.toggle("hidden", type !== "hosts");
+  };
+  form.target_type.addEventListener("change", syncTarget);
+  syncTarget();
+  $$("[data-days]", form).forEach(b => b.addEventListener("click", () => {
+    const days = b.dataset.days.split(",");
+    $$("input[name=day]", form).forEach(cb => (cb.checked = days.includes(cb.value)));
+  }));
+  $("#sched-cancel").addEventListener("click", closeModal);
+  form.addEventListener("submit", async e => {
+    e.preventDefault();
+    const type = form.target_type.value;
+    const body = {
+      name: form.elements.name.value.trim(), enabled: form.enabled.checked,
+      days: $$("input[name=day]:checked", form).map(cb => +cb.value),
+      time: form.time.value, timezone: form.timezone.value.trim(),
+      target_type: type,
+      target_value: type === "group" ? form.group.value : type === "hosts" ? $$("input[name=host]:checked", form).map(cb => +cb.value) : "",
+      mode: form.mode.value, reboot: form.reboot.value,
+      snapshot: form.snapshot.checked, keep_snapshots: +form.keep_snapshots.value || 2,
+    };
+    try {
+      await api(s ? `/api/schedules/${s.id}` : "/api/schedules", { method: s ? "PUT" : "POST", body });
+      closeModal();
+      toast(s ? "Schedule saved" : "Schedule created");
+      lastSchedulesJson = "";
+      refreshView();
+    } catch (err) {
+      $("#sched-error").textContent = err.message;
+    }
+  });
+}
+
 // ------------------------------------------------------------------ routing
 
 function refreshView() {
@@ -1065,6 +1256,7 @@ function refreshView() {
   if (route === "/") refreshDashboard().catch(() => {});
   else if (route.startsWith("/host/")) refreshHost(+route.split("/")[2], true).catch(() => {});
   else if (route === "/backups") refreshBackups().catch(() => {});
+  else if (route === "/schedules") refreshSchedules().catch(() => {});
 }
 
 async function router() {
@@ -1073,12 +1265,13 @@ async function router() {
   closeModal();
   const route = location.hash.replace(/^#/, "") || "/";
   const section = route.startsWith("/jobs") ? "jobs" : route.startsWith("/settings") ? "settings"
-    : route.startsWith("/backups") ? "backups" : "dashboard";
+    : route.startsWith("/backups") ? "backups" : route.startsWith("/schedules") ? "schedules" : "dashboard";
   $$("[data-nav]").forEach(a => a.classList.toggle("active", a.dataset.nav === section));
   try {
     if (route.startsWith("/host/")) await renderHost(+route.split("/")[2]);
     else if (section === "jobs") await renderJobs();
     else if (section === "backups") await renderBackups();
+    else if (section === "schedules") await renderSchedules();
     else if (section === "settings") await renderSettings();
     else await renderDashboard();
   } catch (e) {

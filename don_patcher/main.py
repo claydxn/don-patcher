@@ -11,7 +11,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from starlette.middleware.sessions import SessionMiddleware
 
-from . import __version__, auth, config, db, jobs, pve, releases, ssh
+from . import __version__, auth, config, db, jobs, pve, releases, schedules, ssh
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 
@@ -26,9 +26,10 @@ async def lifespan(app: FastAPI):
     ssh.ensure_client_key()
     jobs.init()
     releases.load_cache()
-    scheduler = asyncio.create_task(jobs.scheduler())
+    background = [asyncio.create_task(jobs.scheduler()), asyncio.create_task(schedules.loop())]
     yield
-    scheduler.cancel()
+    for task in background:
+        task.cancel()
 
 
 app = FastAPI(title="don-patcher", version=__version__, lifespan=lifespan,
@@ -91,6 +92,20 @@ class ReleaseUpgradeIn(BaseModel):
     reboot: Literal["always", "never"] = "always"
     confirm: str = Field(max_length=100)
     snapshot: bool = False
+
+
+class ScheduleIn(BaseModel):
+    name: str = Field(min_length=1, max_length=100)
+    enabled: bool = True
+    days: list[int] = Field(min_length=1, max_length=7)
+    time: str = Field(max_length=5)
+    timezone: str = Field("UTC", max_length=64)
+    target_type: Literal["all", "group", "hosts"] = "all"
+    target_value: str | list[int] | None = None
+    mode: Literal["security", "all"] = "security"
+    reboot: Reboot = "if_required"
+    snapshot: bool = False
+    keep_snapshots: int = Field(2, ge=1, le=10)
 
 
 class PveActionIn(BaseModel):
@@ -208,6 +223,7 @@ async def get_host(host_id: int, user: str = Depends(current_user)):
     host["release"] = releases.status_for(host)
     host["upgrade_plan"] = releases.upgrade_plan(host) if host["os_family"] else None
     host["pve_guest"] = pve.find_guest(host)
+    host["schedules"] = schedules.for_host(host)
     host["updates"] = db.query("SELECT * FROM updates WHERE host_id = ? ORDER BY security DESC, kind, package", (host_id,))
     host["jobs"] = db.query("SELECT id, kind, mode, status, created_by, created, finished FROM jobs "
                             "WHERE host_id = ? ORDER BY id DESC LIMIT 15", (host_id,))
@@ -285,6 +301,52 @@ async def release_upgrade(host_id: int, body: ReleaseUpgradeIn, user: str = Depe
     job_id = jobs.enqueue(host_id, "release_upgrade", mode=plan["target"], reboot=body.reboot, user=user,
                           params=params)
     return {"job_id": job_id}
+
+
+# ---------------------------------------------------------------- patch schedules
+
+def _schedule_or_404(schedule_id: int) -> dict:
+    row = db.one("SELECT * FROM schedules WHERE id = ?", (schedule_id,))
+    if not row:
+        raise HTTPException(404, "Schedule not found")
+    return row
+
+
+@app.get("/api/schedules")
+async def list_schedules(user: str = Depends(current_user)):
+    return [schedules.describe(s) for s in db.query("SELECT * FROM schedules ORDER BY name")]
+
+
+@app.post("/api/schedules")
+async def create_schedule(body: ScheduleIn, user: str = Depends(current_user)):
+    try:
+        schedule_id = schedules.save(schedules.validate(body.model_dump()))
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    return schedules.describe(_schedule_or_404(schedule_id))
+
+
+@app.put("/api/schedules/{schedule_id}")
+async def update_schedule(schedule_id: int, body: ScheduleIn, user: str = Depends(current_user)):
+    _schedule_or_404(schedule_id)
+    try:
+        schedules.save(schedules.validate(body.model_dump()), schedule_id)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    return schedules.describe(_schedule_or_404(schedule_id))
+
+
+@app.delete("/api/schedules/{schedule_id}")
+async def delete_schedule(schedule_id: int, user: str = Depends(current_user)):
+    _schedule_or_404(schedule_id)
+    db.execute("DELETE FROM schedules WHERE id = ?", (schedule_id,))
+    return {"ok": True}
+
+
+@app.post("/api/schedules/{schedule_id}/run")
+async def run_schedule(schedule_id: int, user: str = Depends(current_user)):
+    job_ids = schedules.fire(_schedule_or_404(schedule_id), trigger=f"run now by {user}")
+    return {"job_ids": job_ids}
 
 
 # ---------------------------------------------------------------- Proxmox backups

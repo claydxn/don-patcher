@@ -3,6 +3,8 @@
 import asyncio
 import json
 import logging
+import socket
+import subprocess
 import time
 from datetime import datetime, timedelta, timezone
 
@@ -11,6 +13,7 @@ from . import config, db, distros, pve, releases, ssh
 log = logging.getLogger("don_patcher.jobs")
 
 MAX_OUTPUT = 1_000_000
+AUTO_SNAPSHOT_PREFIX = "auto-patch-"
 
 _host_locks: dict[int, asyncio.Lock] = {}
 _semaphore: asyncio.Semaphore | None = None
@@ -165,10 +168,68 @@ async def scan_host(host_id: int, jl: JobLog) -> None:
         pve.refresh_soon(host_id)
 
 
+def _local_addresses() -> set[str]:
+    global _LOCAL_ADDRESSES
+    if _LOCAL_ADDRESSES is None:
+        addresses = {"127.0.0.1", "::1", "localhost", socket.gethostname()}
+        try:
+            out = subprocess.run(["hostname", "-I"], capture_output=True, text=True, timeout=5).stdout
+            addresses.update(out.split())
+        except (OSError, subprocess.SubprocessError):
+            pass
+        _LOCAL_ADDRESSES = addresses
+    return _LOCAL_ADDRESSES
+
+
+_LOCAL_ADDRESSES: set[str] | None = None
+
+
+def is_self(host: dict) -> bool:
+    """Whether a managed host is the machine don-patcher itself runs on."""
+    return host["address"] in _local_addresses()
+
+
+async def _auto_snapshot(host: dict, keep: int, jl: JobLog) -> None:
+    """Snapshot the host's Proxmox guest, then prune older automatic snapshots to `keep`."""
+    guest = pve.find_guest(host)
+    if not guest:
+        jl.write("Not matched to a Proxmox guest; no snapshot taken.\n")
+        return
+    pve_host = _get_host(guest["pve_host_id"])
+    ref = {"node": guest["node"], "type": guest["type"], "vmid": guest["vmid"], "name": guest["name"]}
+    snapname = f"{AUTO_SNAPSHOT_PREFIX}{datetime.now(timezone.utc):%Y%m%d-%H%M}"
+    jl.write(f"Taking Proxmox snapshot {snapname} of {guest['name']} on {pve_host['name']}...\n")
+    await pve.run_action(pve_host, {**ref, "action": "snapshot", "snapname": snapname,
+                                    "description": "don-patcher: before scheduled patching"}, jl.write)
+    older = sorted((s for s in guest["snapshots"] if s["name"].startswith(AUTO_SNAPSHOT_PREFIX) and s["name"] != snapname),
+                   key=lambda s: s.get("snaptime") or 0)
+    for snap in older[:max(0, len(older) - (keep - 1))]:
+        try:
+            await pve.run_action(pve_host, {**ref, "action": "delete_snapshot", "snapname": snap["name"]}, jl.write)
+        except Exception as exc:
+            jl.write(f"WARNING: could not remove old snapshot {snap['name']}: {exc}\n")
+    pve.refresh_soon(pve_host["id"])
+    jl.write("-" * 60 + "\n")
+
+
 async def patch_host(host_id: int, job: dict, jl: JobLog) -> None:
+    params = json.loads(job.get("params") or "{}")
+    scheduled = bool(params.get("schedule_id"))
+    if params.get("scan_first"):
+        jl.write("Checking for updates before patching...\n")
+        await scan_host(host_id, jl)
+        host = _get_host(host_id)
+        nothing = host["security_count"] == 0 if job["mode"] == "security" else \
+            host["pending_count"] == 0 and host["security_count"] == 0
+        if nothing:
+            jl.write("Nothing to install; skipping this host.\n")
+            return
+        jl.write("-" * 60 + "\n")
     host = _get_host(host_id)
     if not host["os_family"]:
         raise RuntimeError("Host has not been scanned successfully yet; run a scan first")
+    if params.get("snapshot"):
+        await _auto_snapshot(host, int(params.get("keep_snapshots") or 2), jl)
     adapter = distros.adapter_for(host["os_family"], host["os_id"] or "")
     mode = job["mode"]
     selected = json.loads(job["packages"] or "[]")
@@ -202,6 +263,15 @@ async def patch_host(host_id: int, job: dict, jl: JobLog) -> None:
         jl.write("-" * 60 + "\nPatching completed successfully.\n")
 
         reboot = job["reboot"]
+        if scheduled and reboot != "never":
+            if pve.is_pve(host):
+                jl.write("Proxmox VE node: scheduled patching never reboots it, as that would stop all its guests. "
+                         "Reboot it manually when convenient.\n")
+                reboot = "never"
+            elif is_self(host):
+                jl.write("This is the host don-patcher runs on, so it won't reboot itself automatically. "
+                         "Reboot it manually when convenient.\n")
+                reboot = "never"
         do_reboot = reboot == "always"
         if reboot == "if_required":
             _, out, _ = await ssh.run(conn, adapter.reboot_script(), timeout=120, **run)

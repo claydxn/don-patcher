@@ -151,6 +151,15 @@ pre.snippet { background: var(--bg); border: 1px solid var(--border); border-rad
 .alert { padding: 10px 14px; border-radius: 8px; background: var(--warn-bg); color: var(--warn); margin-bottom: 16px; }
 .alert.bad { background: var(--bad-bg); color: var(--bad); }
 .modal h3 { font-size: 14px; margin: 20px 0 8px; }
+.label-text { display: block; font-weight: 500; margin-bottom: 4px; }
+div.field { margin-bottom: 14px; }
+label.field.inline { display: flex; align-items: center; gap: 8px; }
+label.field input[type=checkbox] { width: 16px; flex: none; }
+.chips { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+.chip { border: 1px solid var(--border); border-radius: 99px; padding: 4px 12px; cursor: pointer; user-select: none; }
+.chip input { display: none; }
+.chip:has(input:checked) { background: var(--info-bg); color: var(--info); border-color: transparent; font-weight: 600; }
+.checklist { max-height: 180px; overflow: auto; border: 1px solid var(--border); border-radius: 7px; padding: 6px 10px; display: grid; gap: 4px; }
 progress.meter { width: 160px; height: 8px; accent-color: var(--accent); vertical-align: middle; }
 progress.meter.warn { accent-color: var(--warn); }
 progress.meter.bad { accent-color: var(--bad); }

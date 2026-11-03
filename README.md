@@ -15,6 +15,13 @@ don-patcher is a self-hosted web app for monitoring and patching Linux servers. 
 - **One-click patching:** patch all updates, security only, or selected packages. You can patch one host or many at once. The reboot options are never, if required, or always. After a reboot, don-patcher waits for the host to come back and re-scans it.
 - **Live job logs:** package-manager output streams into the browser. Job history is kept for 90 days.
 - **Scheduled scans:** every 6 hours by default.
+- **Patch schedules:** keep hosts up to date automatically. On the **Schedules** page, pick weekdays, a time and a time zone (daylight saving is handled), then pick the hosts: all of them, a group, or specific ones. Choose security-only or all package updates, and the reboot behaviour.
+  - **Each run** scans first and skips hosts with nothing to install.
+  - **Snapshots:** a run can take a Proxmox snapshot of each matched guest first, keeping only the newest N `auto-patch-*` snapshots.
+  - **Never release upgrades:** schedules only apply package updates.
+  - **Reboot safety:** a schedule never reboots a Proxmox VE node (that would stop its guests) or the host don-patcher runs on. Both are still patched.
+  - **Missed runs:** a run missed while don-patcher was down is skipped if it's more than an hour late.
+  - **Run now** triggers a schedule immediately. Each host page shows which schedule covers it.
 - **Release tracking:** flags hosts whose OS release is end of life, nearing end of life (within 90 days), or has a newer major release (Ubuntu LTS hosts are compared with the next LTS). It also recognises Proxmox VE nodes. Lifecycle data comes from [endoflife.date](https://endoflife.date), refreshed daily, so the container needs outbound HTTPS.
 - **One-click release upgrades (at your own risk):** from the host page, upgrade one release at a time. To confirm, you type the host name.
 

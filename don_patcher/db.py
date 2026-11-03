@@ -78,6 +78,25 @@ CREATE TABLE IF NOT EXISTS pve_inventory (
     data TEXT,
     error TEXT
 );
+
+CREATE TABLE IF NOT EXISTS schedules (
+    id INTEGER PRIMARY KEY,
+    name TEXT NOT NULL,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    days TEXT NOT NULL,
+    time TEXT NOT NULL,
+    timezone TEXT NOT NULL,
+    target_type TEXT NOT NULL,
+    target_value TEXT NOT NULL DEFAULT '',
+    mode TEXT NOT NULL,
+    reboot TEXT NOT NULL,
+    snapshot INTEGER NOT NULL DEFAULT 0,
+    keep_snapshots INTEGER NOT NULL DEFAULT 2,
+    next_run TEXT,
+    last_run TEXT,
+    last_result TEXT,
+    created TEXT NOT NULL DEFAULT (datetime('now'))
+);
 """
 
 # Columns added after the first release; created on existing databases at startup.
