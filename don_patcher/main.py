@@ -11,7 +11,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from starlette.middleware.sessions import SessionMiddleware
 
-from . import __version__, auth, config, db, jobs, pve, releases, schedules, ssh
+from . import __version__, auth, config, cves, db, jobs, pve, releases, schedules, ssh
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 
@@ -26,6 +26,7 @@ async def lifespan(app: FastAPI):
     ssh.ensure_client_key()
     jobs.init()
     releases.load_cache()
+    cves.load_kev()
     background = [asyncio.create_task(jobs.scheduler()), asyncio.create_task(schedules.loop())]
     yield
     for task in background:
@@ -224,6 +225,7 @@ async def get_host(host_id: int, user: str = Depends(current_user)):
     host["upgrade_plan"] = releases.upgrade_plan(host) if host["os_family"] else None
     host["pve_guest"] = pve.find_guest(host)
     host["schedules"] = schedules.for_host(host)
+    host["cves"] = cves.host_summary(host_id)
     host["updates"] = db.query("SELECT * FROM updates WHERE host_id = ? ORDER BY security DESC, kind, package", (host_id,))
     host["jobs"] = db.query("SELECT id, kind, mode, status, created_by, created, finished FROM jobs "
                             "WHERE host_id = ? ORDER BY id DESC LIMIT 15", (host_id,))
@@ -347,6 +349,41 @@ async def delete_schedule(schedule_id: int, user: str = Depends(current_user)):
 async def run_schedule(schedule_id: int, user: str = Depends(current_user)):
     job_ids = schedules.fire(_schedule_or_404(schedule_id), trigger=f"run now by {user}")
     return {"job_ids": job_ids}
+
+
+# ---------------------------------------------------------------- vulnerabilities
+
+Severity = Literal["negligible", "unknown", "low", "medium", "high", "critical"]
+
+
+@app.get("/api/cves")
+async def list_cves(state: Literal["live", "resolved"] = "live", host_id: int | None = None,
+                    min_severity: Severity = "low", fixable: bool = False, kev: bool = False, q: str = "",
+                    limit: int = 300, user: str = Depends(current_user)):
+    return cves.report(state, host_id, min_severity, fixable, kev, q[:100], min(max(limit, 1), 2000))
+
+
+@app.get("/api/cves/summary")
+async def cve_summary(user: str = Depends(current_user)):
+    return cves.summary()
+
+
+@app.get("/api/cves/detail")
+async def cve_detail(key: str, user: str = Depends(current_user)):
+    found = cves.detail(key[:100])
+    if not found:
+        raise HTTPException(404, "Not found on any host")
+    return found
+
+
+@app.post("/api/cves/assess")
+async def cve_assess(host_id: int | None = None, user: str = Depends(current_user)):
+    if not config.CVE_ENABLED:
+        raise HTTPException(400, "CVE lookups are disabled (DON_PATCHER_CVE_ENABLED=false)")
+    ids = [host_id] if host_id is not None else [r["host_id"] for r in db.query("SELECT host_id FROM host_inventory")]
+    for hid in ids:
+        cves.assess_soon(hid)
+    return {"queued": len(ids)}
 
 
 # ---------------------------------------------------------------- Proxmox backups

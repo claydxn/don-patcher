@@ -33,6 +33,17 @@ don-patcher is a self-hosted web app for monitoring and patching Linux servers. 
   | openSUSE Leap | Minor versions only, e.g. 15.5 → 15.6. |
 
   Proxmox VE, RHEL-family and SLES hosts show the recommended manual tool instead. Take a snapshot first. If the host runs in a Proxmox guest, the upgrade dialog can take that snapshot for you.
+- **Vulnerability (CVE) tracking:** every scan records each host's installed packages. don-patcher checks them against [OSV.dev](https://osv.dev) for that host's exact distro release, then re-checks daily so newly published CVEs appear between scans.
+  - **CVEs tab:** live and resolved vulnerabilities, grouped by CVE across hosts. Each shows severity (CVSS v3 score, or the distro's own rating), whether a fixed package is available, the affected hosts with their installed and fixed versions, and when it was first seen.
+  - **Exploited flag:** anything on CISA's [Known Exploited Vulnerabilities](https://www.cisa.gov/known-exploited-vulnerabilities-catalog) list is flagged, including ransomware use, and sorted to the top.
+  - **History:** when a patch removes a vulnerability, it moves to **Resolved** with the date, rather than disappearing.
+  - **Host pages:** each one shows its top live CVEs.
+  - **Coverage:**
+    - **Checked:** Ubuntu LTS and current interim releases, Debian, Rocky Linux, AlmaLinux and openSUSE Leap/Tumbleweed.
+    - **Proxmox VE nodes:** checked for their Debian base packages only.
+    - **End-of-life releases:** OSV drops them, so they're shown as "no data", with a warning to treat them as vulnerable.
+    - **Not checked yet:** RHEL, CentOS Stream, Fedora, Oracle, Amazon Linux and SLES are listed as unsupported.
+  - **Negligible CVEs:** ones the distro rates as negligible or unimportant are hidden by default.
 - **Proxmox backups:** add a Proxmox VE node as a host, with SSH user `root`, and the **Backups** page appears for it. It reads data with `pvesh`, so no API token is needed, and it covers the whole cluster.
   - **Backup jobs:** schedule, next run, guests, storage, mode and retention.
   - **Guests:** every guest's newest backup, how old it is and its size. Each guest's status is one of *OK*, *Stale*, *Failed* (taken from the vzdump task logs), *Verify failed* (PBS), *Never backed up* or *Not scheduled*, plus a flag for guests that aren't in any backup job.
@@ -126,6 +137,7 @@ Settings live in `/etc/don-patcher.env` inside the container. Restart with `syst
 | `DON_PATCHER_JOB_RETENTION_DAYS` | `90` | Job history retention |
 | `DON_PATCHER_BACKUP_MAX_AGE_HOURS` | `36` | *Stale* threshold used only when a guest's job schedule and retention can't be read |
 | `DON_PATCHER_BACKUP_REFRESH_MINUTES` | `15` | How often backup and snapshot data is re-read from Proxmox |
+| `DON_PATCHER_CVE_ENABLED` | `true` | Check installed packages against OSV.dev and CISA KEV (needs outbound HTTPS) |
 | `DON_PATCHER_ADMIN_PASSWORD` | random | Initial admin password (first start only) |
 
 To use a real certificate, replace `/var/lib/don-patcher/tls.crt` and `tls.key` (owned by the `don-patcher` user), then restart.

@@ -143,6 +143,21 @@ class Adapter:
     def reboot_script(self) -> str:
         raise NotImplementedError
 
+    # Installed packages named the way vulnerability databases name them (RPM names here,
+    # Debian source packages for apt).
+    def inventory_script(self) -> str:
+        return "rpm -qa --qf '%{NAME}\\t%{EPOCHNUM}\\t%{VERSION}-%{RELEASE}\\n' 2>/dev/null"
+
+    def parse_inventory(self, output: str) -> list[tuple[str, str]]:
+        packages = set()
+        for line in output.splitlines():
+            parts = line.split("\t")
+            if len(parts) != 3 or parts[0] == "gpg-pubkey":
+                continue
+            name, epoch, version = parts
+            packages.add((name, f"{epoch}:{version}" if epoch not in ("", "0", "(none)") else version))
+        return sorted(packages)
+
     def patch_script(self, mode: str, packages: list[str], patches: list[str]) -> str:
         raise NotImplementedError
 
@@ -209,6 +224,18 @@ class AptAdapter(Adapter):
 
     def reboot_script(self) -> str:
         return "if [ -f /var/run/reboot-required ]; then echo yes; else echo no; fi"
+
+    def inventory_script(self) -> str:
+        # Debian/Ubuntu security data is keyed by source package and source version.
+        return "dpkg-query -W -f='${db:Status-Abbrev}\\t${source:Package}\\t${source:Version}\\n' 2>/dev/null"
+
+    def parse_inventory(self, output: str) -> list[tuple[str, str]]:
+        packages = set()
+        for line in output.splitlines():
+            parts = line.split("\t")
+            if len(parts) == 3 and parts[0].startswith("ii") and parts[1] and parts[2]:
+                packages.add((parts[1], parts[2]))
+        return sorted(packages)
 
     def patch_script(self, mode: str, packages: list[str], patches: list[str]) -> str:
         script = (

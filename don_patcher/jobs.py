@@ -8,7 +8,7 @@ import subprocess
 import time
 from datetime import datetime, timedelta, timezone
 
-from . import config, db, distros, pve, releases, ssh
+from . import config, cves, db, distros, pve, releases, ssh
 
 log = logging.getLogger("don_patcher.jobs")
 
@@ -134,6 +134,14 @@ async def scan_host(host_id: int, jl: JobLog) -> None:
             _, out, err = await ssh.run(conn, adapter.reboot_script(), **run)
             lines = out.strip().splitlines()
             reboot = lines[-1] if lines and lines[-1] in ("yes", "no", "unknown") else "unknown"
+
+            # Package inventory for vulnerability tracking; a failure here must not fail the scan.
+            packages = []
+            try:
+                _, out, _ = await ssh.run(conn, adapter.inventory_script(), root=False, user=host["username"], timeout=120)
+                packages = adapter.parse_inventory(out)
+            except Exception as exc:
+                jl.write(f"WARNING: could not list installed packages for CVE tracking: {exc}\n")
     except Exception as exc:
         db.execute("UPDATE hosts SET last_status = 'error', last_error = ? WHERE id = ?", (str(exc), host_id))
         raise
@@ -166,6 +174,11 @@ async def scan_host(host_id: int, jl: JobLog) -> None:
         jl.write(f"Release {rel['upgrade_to']} is available (current: {rel['cycle']}).\n")
     if product == "proxmox-ve":
         pve.refresh_soon(host_id)
+    if packages:
+        cves.store_inventory(db.one("SELECT * FROM hosts WHERE id = ?", (host_id,)), packages)
+        if config.CVE_ENABLED:
+            cves.assess_soon(host_id)
+            jl.write(f"Recorded {len(packages)} packages; checking them for known vulnerabilities in the background.\n")
 
 
 def _local_addresses() -> set[str]:
@@ -361,6 +374,7 @@ async def scheduler() -> None:
                     enqueue(row["id"], "scan", user="scheduler")
             await releases.refresh(releases.product_for(h)[0] for h in db.query("SELECT * FROM hosts"))
             await pve.refresh_due()
+            await cves.assess_due()
             retention = (datetime.now(timezone.utc) - timedelta(days=config.JOB_RETENTION_DAYS)).strftime("%Y-%m-%d %H:%M:%S")
             db.execute("DELETE FROM jobs WHERE created < ? AND status NOT IN ('queued', 'running')", (retention,))
         except Exception:

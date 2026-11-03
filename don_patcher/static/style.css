@@ -131,6 +131,11 @@ td.check, th.check { width: 36px; }
 .badge.warn { background: var(--warn-bg); color: var(--warn); }
 .badge.bad { background: var(--bad-bg); color: var(--bad); }
 .badge.info { background: var(--info-bg); color: var(--info); }
+.badge.crit { background: var(--bad); color: #fff; }
+.cve-summary { max-width: 420px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.table-foot { padding: 10px 12px; }
+.small-note { font-size: 12px; max-width: 360px; }
+ul.links { margin: 0; padding-left: 18px; word-break: break-all; }
 
 .bulkbar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .facts { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 12px 24px; }

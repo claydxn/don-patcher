@@ -79,6 +79,36 @@ CREATE TABLE IF NOT EXISTS pve_inventory (
     error TEXT
 );
 
+CREATE TABLE IF NOT EXISTS host_inventory (
+    host_id INTEGER PRIMARY KEY REFERENCES hosts(id) ON DELETE CASCADE,
+    ecosystem TEXT,
+    packages TEXT NOT NULL DEFAULT '[]',
+    collected TEXT,
+    assessed TEXT,
+    coverage TEXT,
+    note TEXT
+);
+
+CREATE TABLE IF NOT EXISTS vulns (
+    id TEXT PRIMARY KEY,
+    modified TEXT,
+    data TEXT NOT NULL,
+    fetched TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS host_vulns (
+    host_id INTEGER NOT NULL REFERENCES hosts(id) ON DELETE CASCADE,
+    vuln_id TEXT NOT NULL,
+    package TEXT NOT NULL,
+    installed_version TEXT,
+    fixed_version TEXT,
+    first_seen TEXT NOT NULL,
+    last_seen TEXT NOT NULL,
+    resolved TEXT,
+    PRIMARY KEY (host_id, vuln_id, package)
+);
+CREATE INDEX IF NOT EXISTS host_vulns_vuln ON host_vulns(vuln_id);
+
 CREATE TABLE IF NOT EXISTS schedules (
     id INTEGER PRIMARY KEY,
     name TEXT NOT NULL,

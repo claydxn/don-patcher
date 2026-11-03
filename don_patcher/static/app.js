@@ -461,6 +461,7 @@ async function refreshHost(id, initial) {
       </div>
     </div>
 
+    ${hostCvePanel(h)}
     ${pveGuestPanel(h)}
     ${releaseUpgradePanel(h, busy)}
 
@@ -505,6 +506,7 @@ async function refreshHost(id, initial) {
 
   if (rebootValue) $("#host-reboot").value = rebootValue;
   bindJobLinks();
+  $$("#app [data-cve]").forEach(a => a.addEventListener("click", e => { e.preventDefault(); showCve(a.dataset.cve); }));
 
   $("#pkg-all")?.addEventListener("change", e => {
     $$("[data-pkg]").forEach(cb => { cb.checked = e.target.checked; e.target.checked ? state.selectedPkgs.add(cb.dataset.pkg) : state.selectedPkgs.delete(cb.dataset.pkg); });
@@ -1249,6 +1251,215 @@ async function scheduleForm(s = null) {
   });
 }
 
+// ------------------------------------------------------------------ vulnerabilities
+
+const SEVERITY_BADGE = { critical: "crit", high: "bad", medium: "warn", low: "info", unknown: "", negligible: "" };
+const COVERAGE_LABEL = {
+  ok: ["ok", "Checked"], none: ["bad", "No data"], unsupported: ["", "Unsupported"], error: ["bad", "Error"],
+};
+
+function sevBadge(sev, score) {
+  return `<span class="badge ${SEVERITY_BADGE[sev] ?? ""}">${esc(sev)}${score != null ? ` ${score.toFixed(1)}` : ""}</span>`;
+}
+
+function kevBadge(kev) {
+  if (!kev) return "";
+  return ` <span class="badge crit" title="On CISA's Known Exploited Vulnerabilities list since ${esc(kev.added)}${kev.ransomware ? "; used in ransomware campaigns" : ""}">Exploited${kev.ransomware ? " · ransomware" : ""}</span>`;
+}
+
+function cveLink(key) {
+  return key.startsWith("CVE-") ? `https://nvd.nist.gov/vuln/detail/${encodeURIComponent(key)}` : `https://osv.dev/vulnerability/${encodeURIComponent(key)}`;
+}
+
+function hostList(g, max = 3) {
+  const names = [...new Map(g.hosts.map(h => [h.host_id, h.host_name])).values()];
+  return names.slice(0, max).map(esc).join(", ") + (names.length > max ? ` <span class="muted">+${names.length - max}</span>` : "");
+}
+
+state.cve = { state: "live", min: "low", fixable: false, kev: false, host: "", q: "" };
+let lastCvesJson = "";
+
+async function renderCves(params) {
+  if (params.get("host")) state.cve.host = params.get("host");
+  const hosts = await api("/api/hosts");
+  const f = state.cve;
+  $("#app").innerHTML = `
+    <div class="page-head">
+      <div><h1>Vulnerabilities</h1>
+        <div class="sub">Known CVEs in your hosts' installed packages, live and resolved. Data: OSV.dev distro feeds and CISA KEV.</div></div>
+      <div class="spacer"></div>
+      <button class="btn" id="cve-recheck">Re-check now</button>
+    </div>
+    <div class="cards" id="cve-cards"></div>
+    <div class="panel">
+      <div class="panel-head">
+        <div class="bulkbar">
+          <button class="btn small ${f.state === "live" ? "primary" : ""}" data-cve-state="live">Live</button>
+          <button class="btn small ${f.state === "resolved" ? "primary" : ""}" data-cve-state="resolved">Resolved</button>
+        </div>
+        <select id="cve-min" title="Minimum severity">
+          ${[["critical", "Critical only"], ["high", "High and above"], ["medium", "Medium and above"], ["low", "Low and above"], ["negligible", "Everything"]]
+            .map(([v, l]) => `<option value="${v}" ${f.min === v ? "selected" : ""}>${l}</option>`).join("")}
+        </select>
+        <select id="cve-host"><option value="">All hosts</option>${hosts.map(h =>
+          `<option value="${h.id}" ${String(h.id) === String(f.host) ? "selected" : ""}>${esc(h.name)}</option>`).join("")}</select>
+        <label class="inline"><input type="checkbox" id="cve-fixable" ${f.fixable ? "checked" : ""}> Fix available</label>
+        <label class="inline"><input type="checkbox" id="cve-kev" ${f.kev ? "checked" : ""}> Known exploited</label>
+        <div class="spacer"></div>
+        <input id="cve-q" placeholder="Search CVE, package, host…" value="${esc(f.q)}">
+      </div>
+      <div class="table-wrap" id="cve-table"><div class="empty">Loading…</div></div>
+    </div>
+    <div class="panel">
+      <div class="panel-head"><h2>Coverage</h2><span class="muted">Which hosts are checked, and against which feed</span></div>
+      <div class="table-wrap" id="cve-coverage"></div>
+    </div>`;
+
+  const reload = () => { lastCvesJson = ""; refreshCves(); };
+  $$("[data-cve-state]").forEach(b => b.addEventListener("click", () => {
+    f.state = b.dataset.cveState;
+    $$("[data-cve-state]").forEach(x => x.classList.toggle("primary", x === b));
+    reload();
+  }));
+  $("#cve-min").addEventListener("change", e => { f.min = e.target.value; reload(); });
+  $("#cve-host").addEventListener("change", e => { f.host = e.target.value; reload(); });
+  $("#cve-fixable").addEventListener("change", e => { f.fixable = e.target.checked; reload(); });
+  $("#cve-kev").addEventListener("change", e => { f.kev = e.target.checked; reload(); });
+  let timer;
+  $("#cve-q").addEventListener("input", e => { clearTimeout(timer); timer = setTimeout(() => { f.q = e.target.value; reload(); }, 300); });
+  $("#cve-recheck").addEventListener("click", async () => {
+    try {
+      const { queued } = await api(`/api/cves/assess${f.host ? `?host_id=${f.host}` : ""}`, { method: "POST" });
+      toast(queued ? `Re-checking ${queued} host(s) against OSV.dev…` : "No package inventories yet — scan your hosts first");
+      setTimeout(reload, 1500);
+    } catch (e) { toast(e.message, "bad"); }
+  });
+
+  lastCvesJson = "";
+  await refreshCves();
+  startRefresh(refreshCves, 20000);
+}
+
+async function refreshCves() {
+  const f = state.cve;
+  const qs = new URLSearchParams({ state: f.state, min_severity: f.min, fixable: f.fixable, kev: f.kev, q: f.q, limit: 300 });
+  if (f.host) qs.set("host_id", f.host);
+  const [summary, list] = await Promise.all([api("/api/cves/summary"), api(`/api/cves?${qs}`)]);
+  if (!$("#cve-table")) return;
+  const json = JSON.stringify([summary, list]);
+  if (json === lastCvesJson) return;
+  lastCvesJson = json;
+
+  const card = (label, value, cls = "") => `<div class="card ${cls}"><div class="label" title="${label}">${label}</div><div class="value">${value}</div></div>`;
+  $("#cve-cards").innerHTML =
+    card("Live CVEs", summary.live, summary.live ? "warn" : "ok") +
+    card("Critical", summary.critical, summary.critical ? "bad" : "") +
+    card("High", summary.high, summary.high ? "bad" : "") +
+    card("Fix available", summary.fixable, summary.fixable ? "warn" : "") +
+    card("Known exploited", summary.kev, summary.kev ? "bad" : "") +
+    card("Hosts affected", summary.hosts_affected) +
+    card("Resolved (30 days)", summary.resolved_30d, "ok");
+
+  const resolved = f.state === "resolved";
+  $("#cve-table").innerHTML = !summary.enabled
+    ? `<div class="empty">CVE lookups are disabled (DON_PATCHER_CVE_ENABLED=false).</div>`
+    : !list.items.length
+    ? `<div class="empty">${resolved ? "No resolved vulnerabilities match these filters yet. Patched CVEs move here automatically."
+        : summary.coverage.some(c => c.coverage === "ok") ? "No live vulnerabilities match these filters." : "No hosts checked yet — scan your hosts and they'll be checked automatically."}</div>`
+    : `<table>
+      <thead><tr><th>Severity</th><th>Vulnerability</th><th>Summary</th><th>Package</th><th>Hosts</th><th>Fix</th>
+        <th>${resolved ? "Resolved" : "First seen"}</th></tr></thead>
+      <tbody>${list.items.map(g => `<tr>
+        <td class="nowrap">${sevBadge(g.severity, g.score)}</td>
+        <td class="nowrap"><a href="#" data-cve="${esc(g.key)}" class="mono"><b>${esc(g.key)}</b></a>${kevBadge(g.kev)}</td>
+        <td class="cve-summary" title="${esc(g.summary)}">${esc(g.summary)}</td>
+        <td class="mono">${g.packages.map(esc).join(", ")}</td>
+        <td>${hostList(g)}</td>
+        <td>${resolved ? `<span class="badge ok">Resolved</span>` : g.fix_available ? `<span class="badge ok">Fix available</span>` : `<span class="muted nowrap">No fix yet</span>`}</td>
+        <td class="nowrap" title="${esc(fmtTime(resolved ? g.resolved : g.first_seen))}">${ago(resolved ? g.resolved : g.first_seen)}</td>
+      </tr>`).join("")}</tbody></table>
+      <div class="muted table-foot">Showing ${list.items.length} of ${list.total}${!resolved && f.min !== "negligible" && summary.negligible_hidden ? ` · ${summary.negligible_hidden} negligible/unimportant hidden` : ""}</div>`;
+  $$("#cve-table [data-cve]").forEach(a => a.addEventListener("click", e => { e.preventDefault(); showCve(a.dataset.cve); }));
+
+  $("#cve-coverage").innerHTML = `<table>
+    <thead><tr><th>Host</th><th>OS</th><th>Feed</th><th>Packages</th><th>Last checked</th><th>Status</th><th>Live (crit / high / total)</th></tr></thead>
+    <tbody>${summary.coverage.map(c => {
+      const [cls, label] = c.assessing ? ["info", "Checking…"] : COVERAGE_LABEL[c.coverage] ?? ["", c.collected ? "Pending" : "Not scanned yet"];
+      const n = c.counts ?? {};
+      return `<tr>
+        <td><a href="#/host/${c.id}">${esc(c.name)}</a></td>
+        <td>${esc(c.os_name ?? "—")}</td>
+        <td class="mono">${esc(c.ecosystem ?? "—")}</td>
+        <td>${c.package_count || "—"}</td>
+        <td class="nowrap">${c.assessed ? ago(c.assessed) : "—"}</td>
+        <td><span class="badge ${cls}">${c.assessing ? `<span class="spin"></span> ` : ""}${label}</span>${c.note ? `<div class="muted small-note">${esc(c.note)}</div>` : ""}</td>
+        <td>${c.coverage === "ok" ? `${n.critical ?? 0} / ${n.high ?? 0} / ${n.total ?? 0}` : "—"}</td>
+      </tr>`;
+    }).join("")}</tbody></table>`;
+}
+
+async function showCve(key) {
+  openModal(key, `<div class="empty">Loading…</div>`);
+  let g;
+  try { g = await api(`/api/cves/detail?key=${encodeURIComponent(key)}`); } catch (e) { $("#modal-body").textContent = e.message; return; }
+  const rec = g.records.find(r => r.details) ?? g.records[0] ?? {};
+  const refs = [...new Set(g.records.flatMap(r => r.refs ?? []))].slice(0, 8);
+  $("#modal-body").innerHTML = `
+    <div class="bulkbar">${sevBadge(g.severity, g.score)}${kevBadge(g.kev)}
+      ${g.vector ? `<span class="muted mono">${esc(g.vector)}</span>` : ""}
+      ${g.published ? `<span class="muted">published ${esc(new Date(g.published).toLocaleDateString())}</span>` : ""}</div>
+    ${g.kev ? `<div class="alert bad"><b>Actively exploited.</b> CISA added ${esc(g.kev.cve)} to its Known Exploited
+      Vulnerabilities catalogue on ${esc(g.kev.added)}${g.kev.ransomware ? " and it is known to be used in ransomware campaigns" : ""}. Patch affected hosts first.</div>` : ""}
+    <p>${esc(rec.details || g.summary || "No description available.").replace(/\n/g, "<br>")}</p>
+    <h3>Affected hosts</h3>
+    <div class="table-wrap"><table>
+      <thead><tr><th>Host</th><th>Package</th><th>Installed</th><th>Fixed in</th><th>Status</th><th>First seen</th><th>Advisories</th></tr></thead>
+      <tbody>${g.hosts.map(h => `<tr>
+        <td><a href="#/host/${h.host_id}">${esc(h.host_name)}</a></td>
+        <td class="mono">${esc(h.package)}</td>
+        <td class="mono">${esc(h.installed ?? "—")}</td>
+        <td class="mono">${h.fixed ? esc(h.fixed) : `<span class="muted">no fix yet</span>`}</td>
+        <td>${h.resolved ? `<span class="badge ok" title="${esc(fmtTime(h.resolved))}">Resolved ${ago(h.resolved)}</span>` : `<span class="badge warn">Live</span>`}</td>
+        <td class="nowrap">${ago(h.first_seen)}</td>
+        <td class="muted">${h.advisories.map(a => `<a href="https://osv.dev/vulnerability/${encodeURIComponent(a)}" target="_blank" rel="noopener noreferrer">${esc(a)}</a>`).join(", ")}</td>
+      </tr>`).join("")}</tbody></table></div>
+    <h3>Links</h3>
+    <ul class="links">
+      ${g.cves.map(c => `<li><a href="${cveLink(c)}" target="_blank" rel="noopener noreferrer">${esc(c)} on NVD</a></li>`).join("")}
+      ${refs.map(u => `<li><a href="${esc(u)}" target="_blank" rel="noopener noreferrer">${esc(u)}</a></li>`).join("")}
+    </ul>`;
+}
+
+function hostCvePanel(h) {
+  const c = h.cves;
+  if (!c) return "";
+  const inv = c.inventory;
+  let body;
+  if (!inv) body = `<span class="muted">No package inventory yet; it's collected on the next scan.</span>`;
+  else if (c.assessing) body = `<span class="spin"></span> Checking installed packages against OSV.dev…`;
+  else if (inv.coverage === "none" || inv.coverage === "unsupported" || inv.coverage === "error")
+    body = `<div class="alert ${inv.coverage === "none" ? "bad" : ""}">${esc(inv.note ?? "Not checked.")}</div>`;
+  else if (!c.top.length) body = `<span class="badge ok">No known vulnerabilities</span> <span class="muted">(low severity and above, checked ${ago(inv.assessed)})</span>`;
+  else body = `<table>
+    <thead><tr><th>Severity</th><th>Vulnerability</th><th>Package</th><th>Fix</th><th>Summary</th></tr></thead>
+    <tbody>${c.top.map(g => `<tr>
+      <td class="nowrap">${sevBadge(g.severity, g.score)}</td>
+      <td class="nowrap"><a href="#" data-cve="${esc(g.key)}" class="mono">${esc(g.key)}</a>${kevBadge(g.kev)}</td>
+      <td class="mono">${g.packages.map(esc).join(", ")}</td>
+      <td>${g.fix_available ? `<span class="badge ok">Fix available</span>` : `<span class="muted nowrap">No fix yet</span>`}</td>
+      <td class="cve-summary">${esc(g.summary)}</td>
+    </tr>`).join("")}</tbody></table>`;
+  return `
+    <div class="panel">
+      <div class="panel-head"><h2>Vulnerabilities</h2>
+        ${c.total ? `<span class="badge warn">${c.total} live</span>` : ""}
+        ${inv?.ecosystem ? `<span class="muted mono">${esc(inv.ecosystem)}</span>` : ""}
+        <div class="spacer"></div>
+        <a class="btn small" href="#/cves?host=${h.id}">View all</a></div>
+      <div class="table-wrap panel-body">${body}</div>
+    </div>`;
+}
+
 // ------------------------------------------------------------------ routing
 
 function refreshView() {
@@ -1257,6 +1468,7 @@ function refreshView() {
   else if (route.startsWith("/host/")) refreshHost(+route.split("/")[2], true).catch(() => {});
   else if (route === "/backups") refreshBackups().catch(() => {});
   else if (route === "/schedules") refreshSchedules().catch(() => {});
+  else if (route.startsWith("/cves")) refreshCves().catch(() => {});
 }
 
 async function router() {
@@ -1265,13 +1477,15 @@ async function router() {
   closeModal();
   const route = location.hash.replace(/^#/, "") || "/";
   const section = route.startsWith("/jobs") ? "jobs" : route.startsWith("/settings") ? "settings"
-    : route.startsWith("/backups") ? "backups" : route.startsWith("/schedules") ? "schedules" : "dashboard";
+    : route.startsWith("/backups") ? "backups" : route.startsWith("/schedules") ? "schedules"
+    : route.startsWith("/cves") ? "cves" : "dashboard";
   $$("[data-nav]").forEach(a => a.classList.toggle("active", a.dataset.nav === section));
   try {
     if (route.startsWith("/host/")) await renderHost(+route.split("/")[2]);
     else if (section === "jobs") await renderJobs();
     else if (section === "backups") await renderBackups();
     else if (section === "schedules") await renderSchedules();
+    else if (section === "cves") await renderCves(new URLSearchParams(route.split("?")[1] ?? ""));
     else if (section === "settings") await renderSettings();
     else await renderDashboard();
   } catch (e) {

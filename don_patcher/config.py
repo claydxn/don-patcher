@@ -31,7 +31,9 @@ RELEASE_UPGRADE_REBOOT_WAIT = float(os.environ.get("DON_PATCHER_RELEASE_UPGRADE_
 BACKUP_MAX_AGE_HOURS = float(os.environ.get("DON_PATCHER_BACKUP_MAX_AGE_HOURS", "36"))
 # How often backup/snapshot data is re-read from Proxmox hosts.
 BACKUP_REFRESH_MINUTES = float(os.environ.get("DON_PATCHER_BACKUP_REFRESH_MINUTES", "15"))
-JOB_RETENTION_DAYS =int(os.environ.get("DON_PATCHER_JOB_RETENTION_DAYS", "90"))
+# Look up installed packages in OSV.dev for known vulnerabilities (needs outbound HTTPS).
+CVE_ENABLED = _env_bool("DON_PATCHER_CVE_ENABLED", True)
+JOB_RETENTION_DAYS = int(os.environ.get("DON_PATCHER_JOB_RETENTION_DAYS", "90"))
 
 # Set to false only when serving plain HTTP (e.g. local development).
 COOKIE_SECURE = _env_bool("DON_PATCHER_COOKIE_SECURE", True)
