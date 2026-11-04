@@ -156,6 +156,64 @@ def test_uncovered_release_is_reported(ubuntu_host, monkeypatch):
     assert inv["coverage"] == "none" and "Ubuntu:25.04" in inv["note"]
 
 
+def test_fetches_in_chunks_one_host_at_a_time(ubuntu_host, monkeypatch):
+    # Debian-style records carry no CVSS: they borrow it from the upstream CVE record.
+    records = [osv(f"UBUNTU-CVE-2026-{i}", upstream=[f"CVE-2026-{i}"]) for i in range(1, 6)]
+    records += [osv(f"CVE-2026-{i}", summary="upstream", severity=[
+        {"type": "CVSS_V3", "score": "CVSS:3.1/AV:N/AC:H/PR:N/UI:N/S:U/C:H/I:H/A:H"}]) for i in range(1, 6)]
+    fake = FakeOSV(records, {("openssh", "1:9.6p1-3ubuntu13"): [f"UBUNTU-CVE-2026-{i}" for i in range(1, 6)]})
+    monkeypatch.setattr(cves, "_http", fake)
+    monkeypatch.setattr(cves, "FETCH_CHUNK", 2)
+    other = db.execute("INSERT INTO hosts(name, address, os_id, os_version, os_name) VALUES "
+                       "('cve-host-2', '192.0.2.11', 'ubuntu', '24.04', 'Ubuntu 24.04.3 LTS')")
+    for hid in (ubuntu_host, other):
+        cves.store_inventory(db.one("SELECT * FROM hosts WHERE id = ?", (hid,)), [("openssh", "1:9.6p1-3ubuntu13")])
+
+    running, most = 0, 0
+    real_query = cves._query
+
+    async def counting_query(*args):
+        nonlocal running, most
+        running += 1
+        most = max(most, running)
+        try:
+            return await real_query(*args)
+        finally:
+            running -= 1
+
+    monkeypatch.setattr(cves, "_query", counting_query)
+
+    async def both():
+        await asyncio.gather(cves.assess(ubuntu_host), cves.assess(other))
+
+    try:
+        asyncio.run(both())
+        assert most == 1
+        live = cves.report("live", host_id=ubuntu_host)["items"]
+        assert len(live) == 5 and all(g["score"] == 8.1 and g["severity"] == "high" for g in live)
+        assert all(g["summary"] == "upstream" for g in live)
+        fetches = [c for c in fake.calls if "/vulns/" in c]
+        assert len(fetches) == 10 and len(set(fetches)) == 10  # each record downloaded once across both hosts
+    finally:
+        db.execute("DELETE FROM hosts WHERE id = ?", (other,))
+
+
+def test_grouping_is_cached_until_something_changes(ubuntu_host, monkeypatch):
+    fake = FakeOSV(RECORDS, {("openssh", "1:9.6p1-3ubuntu13"): ["UBUNTU-CVE-2026-1"]})
+    monkeypatch.setattr(cves, "_http", fake)
+    host = db.one("SELECT * FROM hosts WHERE id = ?", (ubuntu_host,))
+    cves.store_inventory(host, [("openssh", "1:9.6p1-3ubuntu13")])
+    asyncio.run(cves.assess(ubuntu_host))
+
+    first = cves.grouped("live", ubuntu_host)
+    assert cves.grouped("live", ubuntu_host) is first  # page polls reuse the result
+    db.execute("UPDATE hosts SET name = 'renamed' WHERE id = ?", (ubuntu_host,))
+    assert cves.grouped("live", ubuntu_host)[0]["hosts"][0]["host_name"] == "renamed"
+    cves.store_inventory(host, [("openssh", "1:9.6p1-3ubuntu13.9")])
+    asyncio.run(cves.assess(ubuntu_host))
+    assert cves.grouped("live", ubuntu_host) == []  # patched: findings changed, cache rebuilt
+
+
 def test_unsupported_os_never_calls_osv(ubuntu_host, monkeypatch):
     fake = FakeOSV([], {})
     monkeypatch.setattr(cves, "_http", fake)

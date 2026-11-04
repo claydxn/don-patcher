@@ -7,6 +7,9 @@ Wants=network-online.target
 User=don-patcher
 Group=don-patcher
 EnvironmentFile=/etc/don-patcher.env
+# Worker threads (SSH, OSV downloads) each get a glibc malloc arena that is never handed back;
+# two arenas keep the resident size close to what Python is actually using.
+Environment=MALLOC_ARENA_MAX=2
 WorkingDirectory=/opt/don-patcher
 ExecStart=/opt/don-patcher/venv/bin/uvicorn don_patcher.main:app \
     --host 0.0.0.0 --port ${DON_PATCHER_PORT} \

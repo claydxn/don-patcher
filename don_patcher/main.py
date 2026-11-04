@@ -225,7 +225,7 @@ async def get_host(host_id: int, user: str = Depends(current_user)):
     host["upgrade_plan"] = releases.upgrade_plan(host) if host["os_family"] else None
     host["pve_guest"] = pve.find_guest(host)
     host["schedules"] = schedules.for_host(host)
-    host["cves"] = cves.host_summary(host_id)
+    host["cves"] = await asyncio.to_thread(cves.host_summary, host_id)
     host["updates"] = db.query("SELECT * FROM updates WHERE host_id = ? ORDER BY security DESC, kind, package", (host_id,))
     host["jobs"] = db.query("SELECT id, kind, mode, status, created_by, created, finished FROM jobs "
                             "WHERE host_id = ? ORDER BY id DESC LIMIT 15", (host_id,))
@@ -357,19 +357,19 @@ Severity = Literal["negligible", "unknown", "low", "medium", "high", "critical"]
 
 
 @app.get("/api/cves")
-async def list_cves(state: Literal["live", "resolved"] = "live", host_id: int | None = None,
+def list_cves(state: Literal["live", "resolved"] = "live", host_id: int | None = None,
                     min_severity: Severity = "low", fixable: bool = False, kev: bool = False, q: str = "",
                     limit: int = 300, user: str = Depends(current_user)):
     return cves.report(state, host_id, min_severity, fixable, kev, q[:100], min(max(limit, 1), 2000))
 
 
 @app.get("/api/cves/summary")
-async def cve_summary(user: str = Depends(current_user)):
+def cve_summary(user: str = Depends(current_user)):
     return cves.summary()
 
 
 @app.get("/api/cves/detail")
-async def cve_detail(key: str, user: str = Depends(current_user)):
+def cve_detail(key: str, user: str = Depends(current_user)):
     found = cves.detail(key[:100])
     if not found:
         raise HTTPException(404, "Not found on any host")

@@ -28,7 +28,10 @@ KEV_URL = "https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulner
 KEV_TTL = 24 * 3600
 REASSESS_AFTER = timedelta(hours=24)
 BATCH = 500
-FETCH_CONCURRENCY = 16
+FETCH_CONCURRENCY = 8
+# Advisories are downloaded, trimmed and saved this many at a time, so full OSV records
+# (kernel CVEs can be megabytes each) never pile up in memory.
+FETCH_CHUNK = 200
 # Every supported distro feed has advisories for openssh; querying it at version "0" tells us
 # whether OSV has data for an ecosystem at all (EOL releases are dropped).
 PROBE_PACKAGE = "openssh"
@@ -41,6 +44,17 @@ _kev: dict[str, dict] = {}
 _kev_loaded = 0.0
 _locks: dict[int, asyncio.Lock] = defaultdict(asyncio.Lock)
 _background: set[asyncio.Task] = set()
+# One assessment at a time: "Scan all" would otherwise download every host's advisories at once.
+_assess_gate = asyncio.Semaphore(1)
+# Grouped findings are rebuilt only when findings, advisories or the KEV list change, not on every
+# page refresh: the pages poll every few seconds and grouping thousands of advisories isn't free.
+_generation = 0
+_grouped: dict[tuple, tuple] = {}
+
+
+def _changed() -> None:
+    global _generation
+    _generation += 1
 
 
 def _kev_file():
@@ -173,6 +187,7 @@ def load_kev() -> None:
         return
     _kev = data.get("by_cve", {})
     _kev_loaded = data.get("fetched", 0)
+    _changed()
 
 
 async def refresh_kev(force: bool = False) -> None:
@@ -188,6 +203,7 @@ async def refresh_kev(force: bool = False) -> None:
                          "ransomware": v.get("knownRansomwareCampaignUse") == "Known"}
             for v in feed.get("vulnerabilities", []) if v.get("cveID")}
     _kev_loaded = time.time()
+    _changed()
     try:
         _kev_file().write_text(json.dumps({"fetched": _kev_loaded, "by_cve": _kev}))
     except OSError:
@@ -222,11 +238,26 @@ def _chunks(items: list, size: int):
         yield items[i:i + size]
 
 
-def load_records(ids) -> dict[str, dict]:
+_LIGHT_FIELDS = ("cves", "summary", "score", "vector", "distro_severity", "published", "affected")
+
+
+def load_records(ids, light: bool = False) -> dict[str, dict]:
+    """Cached advisories by id. light=True skips details and references, which only the detail view shows."""
+    if light:
+        cols = ", ".join(f"json_extract(data, '$.{f}') AS {f}" for f in _LIGHT_FIELDS)
+        cols += ", substr(json_extract(data, '$.details'), 1, 400) AS details"
+    else:
+        cols = "data"
     records = {}
     for chunk in _chunks(sorted(set(ids)), 500):
-        for row in db.query(f"SELECT id, data FROM vulns WHERE id IN ({','.join('?' * len(chunk))})", chunk):
-            records[row["id"]] = json.loads(row["data"])
+        for row in db.query(f"SELECT id, {cols} FROM vulns WHERE id IN ({','.join('?' * len(chunk))})", chunk):
+            if light:
+                rec = dict(row)
+                rec["cves"] = json.loads(rec["cves"] or "[]")
+                rec["affected"] = json.loads(rec["affected"] or "[]")
+                records[row["id"]] = rec
+            else:
+                records[row["id"]] = json.loads(row["data"])
     return records
 
 
@@ -261,21 +292,16 @@ def _wants_upstream_score(rec: dict) -> bool:
     return not urgencies or not all(u == "unimportant" for u in urgencies)
 
 
-async def _fetch_records(wanted: dict[str, str | None]) -> None:
-    """Download advisories that are new or changed since they were cached."""
-    cached = {}
-    for chunk in _chunks(sorted(wanted), 500):
-        for row in db.query(f"SELECT id, modified FROM vulns WHERE id IN ({','.join('?' * len(chunk))})", chunk):
-            cached[row["id"]] = row["modified"]
-    need = [vid for vid, modified in wanted.items() if vid not in cached or (modified and cached[vid] != modified)]
-    if not need:
-        return
-    sem = asyncio.Semaphore(FETCH_CONCURRENCY)
+def _get_trimmed(vid: str) -> dict:
+    return trim(_http("GET", f"{OSV_API}/vulns/{urllib.parse.quote(vid, safe=':')}"))
 
+
+async def _download(ids: list[str], sem: asyncio.Semaphore) -> list[dict]:
+    """Fetch OSV records, trimming each one in the worker thread so the full record never reaches the event loop."""
     async def get(vid: str):
         async with sem:
             try:
-                return await asyncio.to_thread(_http, "GET", f"{OSV_API}/vulns/{urllib.parse.quote(vid, safe=':')}")
+                return await asyncio.to_thread(_get_trimmed, vid)
             except urllib.error.HTTPError as exc:
                 # Upstream CVE records sometimes aren't published to OSV yet; that's expected.
                 (log.debug if exc.code == 404 else log.warning)("Could not fetch %s: %s", vid, exc)
@@ -283,35 +309,59 @@ async def _fetch_records(wanted: dict[str, str | None]) -> None:
                 log.warning("Could not fetch %s: %s", vid, exc)
             return None
 
-    records = [trim(r) for r in await asyncio.gather(*(get(v) for v in need)) if r]
+    return [r for r in await asyncio.gather(*(get(v) for v in ids)) if r]
 
-    # Distro records without a CVSS vector borrow it from the upstream CVE record.
-    lookups = {r["cves"][0] for r in records if _wants_upstream_score(r)}
-    known = load_records(lookups)
-    missing = [c for c in lookups if c not in known]
-    for rec in await asyncio.gather(*(get(c) for c in missing)):
-        if rec:
-            known[rec["id"]] = trim(rec)
-            db.execute("INSERT OR REPLACE INTO vulns(id, modified, data, fetched) VALUES (?, ?, ?, ?)",
-                       (rec["id"], rec.get("modified"), json.dumps(known[rec["id"]]), db.now()))
-    for r in records:
-        upstream = known.get(r["cves"][0]) if r["score"] is None and r["cves"] else None
-        if upstream and upstream.get("score") is not None:
-            r["score"], r["vector"], r["score_source"] = upstream["score"], upstream["vector"], r["cves"][0]
-        if upstream and not r["summary"]:
-            r["summary"] = upstream.get("summary") or ""
 
+def _save(records: list[dict]) -> None:
     with db.transaction() as conn:
         conn.executemany("INSERT OR REPLACE INTO vulns(id, modified, data, fetched) VALUES (?, ?, ?, ?)",
                          [(r["id"], r["modified"], json.dumps(r), db.now()) for r in records])
+    _changed()
+
+
+def _upstream_scores(ids) -> dict[str, dict]:
+    found = {}
+    for chunk in _chunks(sorted(set(ids)), 500):
+        for row in db.query("SELECT id, json_extract(data, '$.score') AS score, json_extract(data, '$.vector') AS vector, "
+                            "json_extract(data, '$.summary') AS summary FROM vulns "
+                            f"WHERE id IN ({','.join('?' * len(chunk))})", chunk):
+            found[row["id"]] = row
+    return found
+
+
+async def _fetch_records(wanted: dict[str, str | None]) -> None:
+    """Download advisories that are new or changed since they were cached."""
+    cached = {}
+    for chunk in _chunks(sorted(wanted), 500):
+        for row in db.query(f"SELECT id, modified FROM vulns WHERE id IN ({','.join('?' * len(chunk))})", chunk):
+            cached[row["id"]] = row["modified"]
+    need = [vid for vid, modified in wanted.items() if vid not in cached or (modified and cached[vid] != modified)]
+    del cached
+    sem = asyncio.Semaphore(FETCH_CONCURRENCY)
+    for ids in _chunks(need, FETCH_CHUNK):
+        records = await _download(ids, sem)
+        # Distro records without a CVSS vector borrow it from the upstream CVE record.
+        lookups = {r["cves"][0] for r in records if _wants_upstream_score(r)}
+        known = await asyncio.to_thread(_upstream_scores, lookups)
+        fetched = await _download([c for c in lookups if c not in known], sem)
+        await asyncio.to_thread(_save, fetched)
+        known.update({r["id"]: r for r in fetched})
+        for r in records:
+            upstream = known.get(r["cves"][0]) if r["score"] is None and r["cves"] else None
+            if upstream and upstream["score"] is not None:
+                r["score"], r["vector"], r["score_source"] = upstream["score"], upstream["vector"], r["cves"][0]
+            if upstream and not r["summary"]:
+                r["summary"] = upstream["summary"] or ""
+        await asyncio.to_thread(_save, records)
 
 
 def _record(host_id: int, ecosystem: str, findings: list[tuple[str, str, str, str]]) -> None:
-    records = load_records(vid for _, _, vid, _ in findings)
+    records = load_records((vid for _, _, vid, _ in findings), light=True)
     current = {}
     for name, version, vid, _ in findings:
         rec = records.get(vid) or {}
         current[(vid, name)] = (version, fixed_version(rec, ecosystem, name))
+    del records
     now = db.now()
     with db.transaction() as conn:
         existing = {(r["vuln_id"], r["package"]): dict(r) for r in
@@ -328,13 +378,14 @@ def _record(host_id: int, ecosystem: str, findings: list[tuple[str, str, str, st
             if (vid, name) not in current and row["resolved"] is None:
                 conn.execute("UPDATE host_vulns SET resolved = ? WHERE host_id = ? AND vuln_id = ? AND package = ?",
                              (now, host_id, vid, name))
+    _changed()
 
 
 async def assess(host_id: int) -> None:
     """Check one host's recorded packages against OSV and update its findings. Never raises."""
     if not config.CVE_ENABLED:
         return
-    async with _locks[host_id]:
+    async with _locks[host_id], _assess_gate:
         inv = db.one("SELECT * FROM host_inventory WHERE host_id = ?", (host_id,))
         if not inv:
             return
@@ -355,7 +406,7 @@ async def assess(host_id: int) -> None:
                 return
             await _fetch_records({vid: modified for _, _, vid, modified in findings})
             await refresh_kev()
-            _record(host_id, inv["ecosystem"], findings)
+            await asyncio.to_thread(_record, host_id, inv["ecosystem"], findings)
             note = db.one("SELECT note FROM host_inventory WHERE host_id = ?", (host_id,))["note"]
             _set_status(host_id, "ok", note)
         except Exception as exc:
@@ -407,7 +458,7 @@ def _rows(state: str, host_id: int | None = None, key: str | None = None) -> lis
 
 def group(rows: list[dict]) -> list[dict]:
     """Merge per-host, per-package findings into one entry per CVE (or advisory if it has no CVE)."""
-    records = load_records(r["vuln_id"] for r in rows)
+    records = load_records((r["vuln_id"] for r in rows), light=True)
     groups: dict[str, dict] = {}
     for r in rows:
         rec = records.get(r["vuln_id"]) or {"id": r["vuln_id"], "cves": [], "affected": []}
@@ -458,13 +509,30 @@ def group(rows: list[dict]) -> list[dict]:
     return list(groups.values())
 
 
+def grouped(state: str, host_id: int | None = None) -> list[dict]:
+    """group(_rows(...)), cached until something changes. Callers must not modify the result."""
+    global _grouped
+    # Host names appear in the groups, so a rename or removal also invalidates the cache.
+    hosts = db.one("SELECT group_concat(id || ':' || name, ',') AS v FROM hosts")["v"]
+    stamp = (_generation, hosts)
+    key = (state, host_id)
+    cached = _grouped.get(key)
+    if cached is not None and cached[0] == stamp:
+        return cached[1]
+    result = group(_rows(state, host_id))
+    if any(v[0] != stamp for v in _grouped.values()):
+        _grouped = {}
+    _grouped[key] = (stamp, result)
+    return result
+
+
 def _sort_key(g: dict):
     return (g["kev"] is not None, SEVERITY_RANK[g["severity"]], g["score"] or 0, g["fix_available"], g["host_count"])
 
 
 def report(state: str = "live", host_id: int | None = None, min_severity: str = "low", fixable: bool = False,
            kev: bool = False, q: str = "", limit: int = 300) -> dict:
-    items = group(_rows(state, host_id))
+    items = grouped(state, host_id)
     floor = SEVERITY_RANK.get(min_severity, 0)
     q = q.strip().lower()
     items = [g for g in items
@@ -479,10 +547,10 @@ def report(state: str = "live", host_id: int | None = None, min_severity: str = 
 
 
 def summary() -> dict:
-    live = group(_rows("live"))
+    live = grouped("live")
     relevant = [g for g in live if g["severity"] != "negligible"]
     month_ago = (datetime.now(timezone.utc) - timedelta(days=30)).strftime("%Y-%m-%d %H:%M:%S")
-    resolved_recent = {g["key"] for g in group(_rows("resolved")) if (g["resolved"] or "") >= month_ago}
+    resolved_recent = {g["key"] for g in grouped("resolved") if (g["resolved"] or "") >= month_ago}
     per_host: dict[int, dict] = defaultdict(lambda: defaultdict(int))
     for g in relevant:
         for hid in {h["host_id"] for h in g["hosts"]}:
@@ -491,11 +559,10 @@ def summary() -> dict:
             per_host[hid]["fixable"] += g["fix_available"]
             per_host[hid]["kev"] += bool(g["kev"])
     coverage = []
-    for row in db.query("SELECT h.id, h.name, h.os_name, hi.ecosystem, hi.packages, hi.collected, hi.assessed, "
-                        "hi.coverage, hi.note FROM hosts h LEFT JOIN host_inventory hi ON hi.host_id = h.id ORDER BY h.name"):
-        coverage.append({**{k: row[k] for k in ("id", "name", "os_name", "ecosystem", "collected", "assessed", "coverage", "note")},
-                         "package_count": len(json.loads(row["packages"] or "[]")) if row["packages"] else 0,
-                         "assessing": is_assessing(row["id"]), "counts": dict(per_host.get(row["id"], {}))})
+    for row in db.query("SELECT h.id, h.name, h.os_name, hi.ecosystem, coalesce(json_array_length(hi.packages), 0) "
+                        "AS package_count, hi.collected, hi.assessed, hi.coverage, hi.note "
+                        "FROM hosts h LEFT JOIN host_inventory hi ON hi.host_id = h.id ORDER BY h.name"):
+        coverage.append({**row, "assessing": is_assessing(row["id"]), "counts": dict(per_host.get(row["id"], {}))})
     return {
         "live": len(relevant),
         "critical": sum(g["severity"] == "critical" for g in relevant),
@@ -512,12 +579,14 @@ def summary() -> dict:
 
 
 def detail(key: str) -> dict | None:
-    rows = _rows("all")
-    records = load_records(r["vuln_id"] for r in rows)
-    matching = [r for r in rows if r["vuln_id"] == key or key in (records.get(r["vuln_id"]) or {}).get("cves", [])]
+    ids = {row["id"] for row in db.query(
+        "SELECT v.id FROM vulns v WHERE v.id = ? OR EXISTS (SELECT 1 FROM json_each(v.data, '$.cves') WHERE value = ?)",
+        (key, key))} | {key}
+    matching = [r for r in _rows("all") if r["vuln_id"] in ids]
     if not matching:
         return None
     g = group(matching)[0]
+    records = load_records(g["advisories"])
     g["records"] = [records[a] for a in g["advisories"] if a in records]
     return g
 
