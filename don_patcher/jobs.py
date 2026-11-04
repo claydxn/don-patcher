@@ -213,7 +213,7 @@ async def _auto_snapshot(host: dict, keep: int, jl: JobLog) -> None:
     snapname = f"{AUTO_SNAPSHOT_PREFIX}{datetime.now(timezone.utc):%Y%m%d-%H%M}"
     jl.write(f"Taking Proxmox snapshot {snapname} of {guest['name']} on {pve_host['name']}...\n")
     await pve.run_action(pve_host, {**ref, "action": "snapshot", "snapname": snapname,
-                                    "description": "don-patcher: before scheduled patching"}, jl.write)
+                                    "description": "don-patcher: before automatic patching"}, jl.write)
     older = sorted((s for s in guest["snapshots"] if s["name"].startswith(AUTO_SNAPSHOT_PREFIX) and s["name"] != snapname),
                    key=lambda s: s.get("snaptime") or 0)
     for snap in older[:max(0, len(older) - (keep - 1))]:
@@ -227,7 +227,8 @@ async def _auto_snapshot(host: dict, keep: int, jl: JobLog) -> None:
 
 async def patch_host(host_id: int, job: dict, jl: JobLog) -> None:
     params = json.loads(job.get("params") or "{}")
-    scheduled = bool(params.get("schedule_id"))
+    # Scheduled runs and automatic CVE fixes happen with nobody watching.
+    scheduled = bool(params.get("schedule_id") or params.get("auto"))
     if params.get("scan_first"):
         jl.write("Checking for updates before patching...\n")
         await scan_host(host_id, jl)
@@ -286,7 +287,7 @@ async def patch_host(host_id: int, job: dict, jl: JobLog) -> None:
         reboot = job["reboot"]
         if scheduled and reboot != "never":
             if pve.is_pve(host):
-                jl.write("Proxmox VE node: scheduled patching never reboots it, as that would stop all its guests. "
+                jl.write("Proxmox VE node: automatic patching never reboots it, as that would stop all its guests. "
                          "Reboot it manually when convenient.\n")
                 reboot = "never"
             elif is_self(host):
@@ -387,6 +388,23 @@ async def _wait_for_host(host: dict, jl: JobLog, timeout: float = config.REBOOT_
     raise RuntimeError(f"Host did not come back within {int(timeout)}s after reboot")
 
 
+async def auto_fix_exploited() -> list[int]:
+    """Queue fixes for actively exploited CVEs (CISA KEV) wherever a fixed package is available."""
+    settings = cves.auto_fix_settings()
+    if not settings["enabled"] or not config.CVE_ENABLED:
+        return []
+    queued = []
+    for host_id, key, packages in await asyncio.to_thread(cves.auto_fix_targets):
+        host = db.one("SELECT id, name, os_family FROM hosts WHERE id = ?", (host_id,))
+        if not host or not host["os_family"]:
+            continue
+        log.info("Auto-fixing exploited %s on %s (%s)", key, host["name"], ", ".join(packages))
+        queued.append(enqueue(host_id, "patch", mode="cve", packages=packages, reboot=settings["reboot"], user="auto-fix",
+                              params={"cve": key, "auto": True, "snapshot": settings["snapshot"],
+                                      "keep_snapshots": settings["keep_snapshots"]}))
+    return queued
+
+
 async def scheduler() -> None:
     """Periodically queue scans for hosts that are due, and prune old job history."""
     while True:
@@ -398,6 +416,7 @@ async def scheduler() -> None:
             await releases.refresh(releases.product_for(h)[0] for h in db.query("SELECT * FROM hosts"))
             await pve.refresh_due()
             await cves.assess_due()
+            await auto_fix_exploited()
             retention = (datetime.now(timezone.utc) - timedelta(days=config.JOB_RETENTION_DAYS)).strftime("%Y-%m-%d %H:%M:%S")
             db.execute("DELETE FROM jobs WHERE created < ? AND status NOT IN ('queued', 'running')", (retention,))
         except Exception:

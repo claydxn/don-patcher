@@ -14,6 +14,7 @@ from starlette.middleware.sessions import SessionMiddleware
 from . import __version__, auth, config, cves, db, jobs, pve, releases, schedules, ssh
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+log = logging.getLogger("don_patcher.main")
 
 STATIC_DIR = Path(__file__).parent / "static"
 CSRF_HEADER = "x-don-patcher"
@@ -384,6 +385,26 @@ async def cve_assess(host_id: int | None = None, user: str = Depends(current_use
     for hid in ids:
         cves.assess_soon(hid)
     return {"queued": len(ids)}
+
+
+class AutoFixIn(BaseModel):
+    enabled: bool
+    reboot: Reboot = "never"
+    snapshot: bool = False
+    keep_snapshots: int = Field(2, ge=1, le=10)
+
+
+@app.get("/api/cves/auto-fix")
+async def get_auto_fix(user: str = Depends(current_user)):
+    return cves.auto_fix_settings()
+
+
+@app.put("/api/cves/auto-fix")
+async def put_auto_fix(body: AutoFixIn, user: str = Depends(current_user)):
+    settings = cves.save_auto_fix_settings(body.model_dump())
+    log.info("%s set CVE auto-fix to %s", user, settings)
+    # Act on anything already waiting rather than at the next scheduler pass.
+    return {**settings, "queued": len(await jobs.auto_fix_exploited())}
 
 
 class CveFixIn(BaseModel):

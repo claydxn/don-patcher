@@ -595,3 +595,38 @@ def host_summary(host_id: int) -> dict:
     inv = db.one("SELECT ecosystem, collected, assessed, coverage, note FROM host_inventory WHERE host_id = ?", (host_id,))
     top = report("live", host_id=host_id, min_severity="low", limit=8)
     return {"inventory": inv, "assessing": is_assessing(host_id), "total": top["total"], "top": top["items"]}
+
+
+# ---------------------------------------------------------------- automatic fixes for exploited CVEs
+
+AUTO_FIX_DEFAULTS = {"enabled": True, "reboot": "never", "snapshot": False, "keep_snapshots": 2}
+# A fix that didn't resolve the CVE (fixed version not in the repos yet) is retried after this long.
+AUTO_FIX_RETRY = timedelta(hours=24)
+
+
+def auto_fix_settings() -> dict:
+    return {**AUTO_FIX_DEFAULTS, **(db.get_setting("auto_fix") or {})}
+
+
+def save_auto_fix_settings(settings: dict) -> dict:
+    db.set_setting("auto_fix", {k: settings[k] for k in AUTO_FIX_DEFAULTS})
+    return auto_fix_settings()
+
+
+def auto_fix_targets() -> list[tuple[int, str, list[str]]]:
+    """(host_id, CVE, packages) for live, known-exploited findings with a fix available that
+    haven't had a fix job queued, running, or tried recently."""
+    wanted: dict[tuple[int, str], set[str]] = defaultdict(set)
+    for g in grouped("live"):
+        if not g["kev"]:
+            continue
+        for h in g["hosts"]:
+            if h["fixed"] and h["resolved"] is None:
+                wanted[(h["host_id"], g["key"])].add(h["package"])
+    if not wanted:
+        return []
+    since = (datetime.now(timezone.utc) - AUTO_FIX_RETRY).strftime("%Y-%m-%d %H:%M:%S")
+    recent = {(r["host_id"], json.loads(r["params"] or "{}").get("cve")) for r in db.query(
+        "SELECT host_id, params FROM jobs WHERE kind = 'patch' AND mode = 'cve' "
+        "AND (status IN ('queued', 'running') OR created >= ?)", (since,))}
+    return [(hid, key, sorted(pkgs)) for (hid, key), pkgs in sorted(wanted.items()) if (hid, key) not in recent]

@@ -631,7 +631,10 @@ async function hostAction(h, act) {
 // ------------------------------------------------------------------ jobs
 
 function jobLabel(j) {
-  if (j.kind === "patch" && j.mode === "cve") return `CVE fix · ${JSON.parse(j.params || "{}").cve ?? ""}`;
+  if (j.kind === "patch" && j.mode === "cve") {
+    const p = JSON.parse(j.params || "{}");
+    return `${p.auto ? "Auto-fix" : "CVE fix"} · ${p.cve ?? ""}`;
+  }
   if (j.kind === "patch") return `Patch · ${MODE_LABEL[j.mode] ?? j.mode}`;
   if (j.kind === "pve") return pveJobLabel(j.params ? JSON.parse(j.params) : { action: j.mode });
   if (j.kind === "release_upgrade") return `Release upgrade → ${j.mode}`;
@@ -1281,9 +1284,39 @@ function hostList(g, max = 3) {
 state.cve = { state: "live", min: "low", fixable: false, kev: false, host: "", q: "" };
 let lastCvesJson = "";
 
+function renderAutoFix(a) {
+  $("#autofix-panel").innerHTML = `
+    <div class="panel-head"><h2>Auto-fix exploited CVEs</h2>
+      <span class="badge ${a.enabled ? "ok" : ""}">${a.enabled ? "On" : "Off"}</span>
+      <span class="muted">When a CVE on CISA's known-exploited list has a fixed package available, it's applied automatically (checked every 5 minutes).</span></div>
+    <div class="panel-body">
+      <form id="autofix-form" class="bulkbar">
+        <label class="inline"><input type="checkbox" name="enabled" ${a.enabled ? "checked" : ""}> Enabled</label>
+        <label class="inline">Reboot <select name="reboot">${Object.entries(REBOOT_LABEL).map(([k, l]) =>
+          `<option value="${k}" ${a.reboot === k ? "selected" : ""}>${l}</option>`).join("")}</select></label>
+        <label class="inline"><input type="checkbox" name="snapshot" ${a.snapshot ? "checked" : ""}> Proxmox snapshot first, keep</label>
+        <input type="number" name="keep_snapshots" class="num" min="1" max="10" value="${a.keep_snapshots}" title="Automatic snapshots to keep per guest">
+        <button class="btn small primary">Save</button>
+      </form>
+      <p class="muted small-note wide">Only the affected packages are upgraded. Proxmox nodes and the host don-patcher runs on are never rebooted automatically.
+        A fix that doesn't resolve the CVE (for example, the fixed version isn't in the host's repositories yet) is retried after 24 hours.</p>
+    </div>`;
+  $("#autofix-form").addEventListener("submit", async e => {
+    e.preventDefault();
+    const form = e.target;
+    try {
+      const saved = await api("/api/cves/auto-fix", { method: "PUT", body: {
+        enabled: form.enabled.checked, reboot: form.reboot.value, snapshot: form.snapshot.checked,
+        keep_snapshots: Number(form.keep_snapshots.value) } });
+      toast(`Auto-fix ${saved.enabled ? "on" : "off"}${saved.queued ? `; queued fixes for ${plural(saved.queued, "exploited CVE")}` : ""}`);
+      renderAutoFix(saved);
+    } catch (err) { toast(err.message, "bad"); }
+  });
+}
+
 async function renderCves(params) {
   if (params.get("host")) state.cve.host = params.get("host");
-  const hosts = await api("/api/hosts");
+  const [hosts, autoFix] = await Promise.all([api("/api/hosts"), api("/api/cves/auto-fix")]);
   const f = state.cve;
   $("#app").innerHTML = `
     <div class="page-head">
@@ -1293,6 +1326,7 @@ async function renderCves(params) {
       <button class="btn" id="cve-recheck">Re-check now</button>
     </div>
     <div class="cards" id="cve-cards"></div>
+    <div class="panel" id="autofix-panel"></div>
     <div class="panel">
       <div class="panel-head">
         <div class="bulkbar">
@@ -1337,6 +1371,7 @@ async function renderCves(params) {
     } catch (e) { toast(e.message, "bad"); }
   });
 
+  renderAutoFix(autoFix);
   lastCvesJson = "";
   await refreshCves();
   startRefresh(refreshCves, 20000);

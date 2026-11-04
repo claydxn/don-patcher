@@ -99,9 +99,12 @@ def ubuntu_host(monkeypatch):
                          "('cve-host', '192.0.2.10', 'ubuntu', '24.04', 'Ubuntu 24.04.3 LTS')")
     monkeypatch.setattr(cves, "_kev", {})
     monkeypatch.setattr(cves, "_kev_loaded", 0.0)
+    # The app's scheduler would otherwise auto-fix the exploited test CVE as soon as a TestClient starts.
+    db.set_setting("auto_fix", {"enabled": False})
     yield host_id
     db.execute("DELETE FROM hosts WHERE id = ?", (host_id,))
     db.execute("DELETE FROM vulns")
+    db.execute("DELETE FROM settings")
 
 
 RECORDS = [
@@ -319,3 +322,90 @@ def test_cve_fix_api_and_job(ubuntu_host, monkeypatch):
     assert 'SRCS=" openssh "' in scripts[0]
     assert "CVE-2026-1 is resolved on this host" in "".join(log.parts)
     assert [g["key"] for g in cves.report("resolved", host_id=ubuntu_host)["items"]] == ["CVE-2026-1"]
+
+
+def test_auto_fix_exploited(ubuntu_host, monkeypatch):
+    from don_patcher import jobs
+    monkeypatch.setattr(cves, "_http", FakeOSV(RECORDS, {("openssh", "1:9.6p1-3ubuntu13"): ["UBUNTU-CVE-2026-1", "USN-9999-1"],
+                                                       ("openssl", "3.0.13-0ubuntu3"): ["UBUNTU-CVE-2026-2"]}))
+    db.execute("DELETE FROM settings")
+    db.execute("UPDATE hosts SET os_family = 'apt' WHERE id = ?", (ubuntu_host,))
+    cves.store_inventory(db.one("SELECT * FROM hosts WHERE id = ?", (ubuntu_host,)),
+                         [("openssh", "1:9.6p1-3ubuntu13"), ("openssl", "3.0.13-0ubuntu3")])
+    asyncio.run(cves.assess(ubuntu_host))
+
+    # Only the exploited CVE (CVE-2026-1, on the KEV list) is picked; CVE-2026-2 isn't exploited.
+    assert cves.auto_fix_targets() == [(ubuntu_host, "CVE-2026-1", ["openssh"])]
+
+    queued = []
+
+    def fake_enqueue(host_id, kind, **kw):
+        queued.append((host_id, kind, kw))
+        return db.execute("INSERT INTO jobs(host_id, kind, mode, packages, reboot, status, created_by, params) "
+                          "VALUES (?, ?, ?, '[]', ?, 'queued', ?, ?)",
+                          (host_id, kind, kw["mode"], kw["reboot"], kw["user"], json.dumps(kw["params"])))
+
+    monkeypatch.setattr(jobs, "enqueue", fake_enqueue)
+    try:
+        assert cves.auto_fix_settings()["enabled"]  # on by default
+        assert len(asyncio.run(jobs.auto_fix_exploited())) == 1
+        assert queued[0][2]["params"] == {"cve": "CVE-2026-1", "auto": True, "snapshot": False, "keep_snapshots": 2}
+        assert queued[0][2]["user"] == "auto-fix" and queued[0][2]["reboot"] == "never"
+        # Not queued again while that job is pending, or for a day after it ran.
+        assert asyncio.run(jobs.auto_fix_exploited()) == []
+        db.execute("UPDATE jobs SET status = 'success' WHERE host_id = ?", (ubuntu_host,))
+        assert cves.auto_fix_targets() == []
+        db.execute("UPDATE jobs SET created = datetime('now', '-25 hours') WHERE host_id = ?", (ubuntu_host,))
+        assert cves.auto_fix_targets() == [(ubuntu_host, "CVE-2026-1", ["openssh"])]
+
+        db.set_setting("auto_fix", {"enabled": False})  # keep the app's scheduler out of the way
+        with TestClient(app) as client:
+            assert client.post("/api/login", json={"username": "admin", "password": "test-password-123"}, headers=H).status_code == 200
+            r = client.put("/api/cves/auto-fix", json={"enabled": False, "reboot": "if_required"}, headers=H)
+            assert r.status_code == 200 and r.json()["enabled"] is False and r.json()["queued"] == 0
+            assert client.get("/api/cves/auto-fix").json() == {"enabled": False, "reboot": "if_required",
+                                                                 "snapshot": False, "keep_snapshots": 2}
+            assert client.put("/api/cves/auto-fix", json={"enabled": True, "keep_snapshots": 50}, headers=H).status_code == 422
+            # Turning it on acts straight away on what's waiting.
+            r = client.put("/api/cves/auto-fix", json={"enabled": True, "reboot": "if_required", "snapshot": True}, headers=H)
+            assert r.json()["queued"] == 1 and queued[-1][2]["reboot"] == "if_required" and queued[-1][2]["params"]["snapshot"]
+    finally:
+        db.execute("DELETE FROM jobs WHERE host_id = ?", (ubuntu_host,))
+        db.execute("DELETE FROM settings")
+
+
+def test_automatic_fix_never_reboots_a_proxmox_node(ubuntu_host, monkeypatch):
+    from contextlib import asynccontextmanager
+    from don_patcher import jobs
+    db.execute("UPDATE hosts SET os_family = 'apt' WHERE id = ?", (ubuntu_host,))
+    commands = []
+
+    @asynccontextmanager
+    async def fake_session(h):
+        yield object()
+
+    async def fake_run(conn, script, **kw):
+        commands.append(script)
+        return 0, "", ""
+
+    async def fake_scan(hid, jl):
+        pass
+
+    async def fake_report(*args):
+        pass
+
+    monkeypatch.setattr(jobs.ssh, "session", fake_session)
+    monkeypatch.setattr(jobs.ssh, "run", fake_run)
+    monkeypatch.setattr(jobs, "scan_host", fake_scan)
+    monkeypatch.setattr(jobs, "_report_cve_fix", fake_report)
+    monkeypatch.setattr(jobs.pve, "is_pve", lambda host: True)
+    job_id = db.execute("INSERT INTO jobs(host_id, kind, mode, packages, reboot, status, params) "
+                        "VALUES (?, 'patch', 'cve', ?, 'always', 'running', ?)",
+                        (ubuntu_host, json.dumps(["openssh"]), json.dumps({"cve": "CVE-2026-1", "auto": True})))
+    log = jobs.JobLog(job_id)
+    try:
+        asyncio.run(jobs.patch_host(ubuntu_host, db.one("SELECT * FROM jobs WHERE id = ?", (job_id,)), log))
+    finally:
+        db.execute("DELETE FROM jobs WHERE id = ?", (job_id,))
+    assert "never reboots it" in "".join(log.parts)
+    assert len(commands) == 1  # the fix only: no reboot command

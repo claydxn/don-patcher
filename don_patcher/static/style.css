@@ -135,6 +135,8 @@ td.check, th.check { width: 36px; }
 .cve-summary { max-width: 420px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .table-foot { padding: 10px 12px; }
 .small-note { font-size: 12px; max-width: 360px; }
+.small-note.wide { max-width: none; margin: 10px 0 0; }
+input.num { width: 64px; }
 ul.links { margin: 0; padding-left: 18px; word-break: break-all; }
 
 .bulkbar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }

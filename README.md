@@ -37,6 +37,10 @@ don-patcher is a self-hosted web app for monitoring and patching Linux servers. 
   - **CVEs tab:** live and resolved vulnerabilities, grouped by CVE across hosts. Each shows severity (CVSS v3 score, or the distro's own rating), whether a fixed package is available, the affected hosts with their installed and fixed versions, and when it was first seen.
   - **Exploited flag:** anything on CISA's [Known Exploited Vulnerabilities](https://www.cisa.gov/known-exploited-vulnerabilities-catalog) list is flagged, including ransomware use, and sorted to the top.
   - **One-click fix:** a CVE with a fixed package available gets a **Fix** button, on one host or every affected host. It upgrades only the affected packages (on Debian and Ubuntu, every installed package built from the affected source package), with your choice of reboot. It then re-scans and reports whether the CVE is resolved. If the fixed version isn't in the host's repositories yet (for example, Ubuntu Pro-only fixes), the job log says so.
+  - **Auto-fix for exploited CVEs:** on by default. Every 5 minutes, any live CVE on CISA's known-exploited list that has a fixed package available is fixed automatically on every affected host, the same way as the Fix button. Configure it on the CVEs tab:
+    - **Reboot:** none by default. Proxmox nodes and the host don-patcher runs on are never rebooted automatically.
+    - **Proxmox snapshot:** optionally taken first.
+    - **Retries:** a fix that didn't resolve the CVE is retried after 24 hours.
   - **History:** when a patch removes a vulnerability, it moves to **Resolved** with the date, rather than disappearing.
   - **Host pages:** each one shows its top live CVEs.
   - **Coverage:**

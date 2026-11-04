@@ -1,3 +1,4 @@
+import json
 import sqlite3
 import threading
 from contextlib import contextmanager
@@ -127,6 +128,11 @@ CREATE TABLE IF NOT EXISTS schedules (
     last_result TEXT,
     created TEXT NOT NULL DEFAULT (datetime('now'))
 );
+
+CREATE TABLE IF NOT EXISTS settings (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
 """
 
 # Columns added after the first release; created on existing databases at startup.
@@ -180,6 +186,16 @@ def execute(sql: str, params=()) -> int:
     """Run a statement and return the last inserted row id."""
     with _lock:
         return _conn.execute(sql, params).lastrowid
+
+
+def get_setting(key: str, default=None):
+    row = one("SELECT value FROM settings WHERE key = ?", (key,))
+    return json.loads(row["value"]) if row else default
+
+
+def set_setting(key: str, value) -> None:
+    execute("INSERT INTO settings(key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            (key, json.dumps(value)))
 
 
 @contextmanager
