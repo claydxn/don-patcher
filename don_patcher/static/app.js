@@ -63,7 +63,7 @@ function fmtUptime(sec) {
 }
 
 const FAMILY_LABEL = { apt: "apt", dnf: "dnf", zypper: "zypper" };
-const MODE_LABEL = { all: "All updates", security: "Security only", packages: "Selected" };
+const MODE_LABEL = { all: "All updates", security: "Security only", packages: "Selected", cve: "CVE fix" };
 const REBOOT_LABEL = { never: "No reboot", if_required: "Reboot if required", always: "Always reboot" };
 
 function statusBadge(h) {
@@ -507,6 +507,7 @@ async function refreshHost(id, initial) {
   if (rebootValue) $("#host-reboot").value = rebootValue;
   bindJobLinks();
   $$("#app [data-cve]").forEach(a => a.addEventListener("click", e => { e.preventDefault(); showCve(a.dataset.cve); }));
+  $$("#app [data-fix]").forEach(b => b.addEventListener("click", () => fixCve(h.cves.top.find(g => g.key === b.dataset.fix), h.id)));
 
   $("#pkg-all")?.addEventListener("change", e => {
     $$("[data-pkg]").forEach(cb => { cb.checked = e.target.checked; e.target.checked ? state.selectedPkgs.add(cb.dataset.pkg) : state.selectedPkgs.delete(cb.dataset.pkg); });
@@ -630,6 +631,7 @@ async function hostAction(h, act) {
 // ------------------------------------------------------------------ jobs
 
 function jobLabel(j) {
+  if (j.kind === "patch" && j.mode === "cve") return `CVE fix · ${JSON.parse(j.params || "{}").cve ?? ""}`;
   if (j.kind === "patch") return `Patch · ${MODE_LABEL[j.mode] ?? j.mode}`;
   if (j.kind === "pve") return pveJobLabel(j.params ? JSON.parse(j.params) : { action: j.mode });
   if (j.kind === "release_upgrade") return `Release upgrade → ${j.mode}`;
@@ -1375,11 +1377,12 @@ async function refreshCves() {
         <td class="cve-summary" title="${esc(g.summary)}">${esc(g.summary)}</td>
         <td class="mono">${g.packages.map(esc).join(", ")}</td>
         <td>${hostList(g)}</td>
-        <td>${resolved ? `<span class="badge ok">Resolved</span>` : g.fix_available ? `<span class="badge ok">Fix available</span>` : `<span class="muted nowrap">No fix yet</span>`}</td>
+        <td>${resolved ? `<span class="badge ok">Resolved</span>` : fixCell(g)}</td>
         <td class="nowrap" title="${esc(fmtTime(resolved ? g.resolved : g.first_seen))}">${ago(resolved ? g.resolved : g.first_seen)}</td>
       </tr>`).join("")}</tbody></table>
       <div class="muted table-foot">Showing ${list.items.length} of ${list.total}${!resolved && f.min !== "negligible" && summary.negligible_hidden ? ` · ${summary.negligible_hidden} negligible/unimportant hidden` : ""}</div>`;
   $$("#cve-table [data-cve]").forEach(a => a.addEventListener("click", e => { e.preventDefault(); showCve(a.dataset.cve); }));
+  $$("#cve-table [data-fix]").forEach(b => b.addEventListener("click", () => fixCve(list.items.find(g => g.key === b.dataset.fix))));
 
   $("#cve-coverage").innerHTML = `<table>
     <thead><tr><th>Host</th><th>OS</th><th>Feed</th><th>Packages</th><th>Last checked</th><th>Status</th><th>Live (crit / high / total)</th></tr></thead>
@@ -1411,9 +1414,10 @@ async function showCve(key) {
     ${g.kev ? `<div class="alert bad"><b>Actively exploited.</b> CISA added ${esc(g.kev.cve)} to its Known Exploited
       Vulnerabilities catalogue on ${esc(g.kev.added)}${g.kev.ransomware ? " and it is known to be used in ransomware campaigns" : ""}. Patch affected hosts first.</div>` : ""}
     <p>${esc(rec.details || g.summary || "No description available.").replace(/\n/g, "<br>")}</p>
-    <h3>Affected hosts</h3>
+    <div class="bulkbar"><h3>Affected hosts</h3><div class="spacer"></div>
+      ${fixable(g).length ? `<button class="btn small primary" id="cve-fix-all">Fix on ${plural(new Set(fixable(g).map(h => h.host_id)).size, "host")}</button>` : ""}</div>
     <div class="table-wrap"><table>
-      <thead><tr><th>Host</th><th>Package</th><th>Installed</th><th>Fixed in</th><th>Status</th><th>First seen</th><th>Advisories</th></tr></thead>
+      <thead><tr><th>Host</th><th>Package</th><th>Installed</th><th>Fixed in</th><th>Status</th><th>First seen</th><th>Advisories</th><th></th></tr></thead>
       <tbody>${g.hosts.map(h => `<tr>
         <td><a href="#/host/${h.host_id}">${esc(h.host_name)}</a></td>
         <td class="mono">${esc(h.package)}</td>
@@ -1422,12 +1426,57 @@ async function showCve(key) {
         <td>${h.resolved ? `<span class="badge ok" title="${esc(fmtTime(h.resolved))}">Resolved ${ago(h.resolved)}</span>` : `<span class="badge warn">Live</span>`}</td>
         <td class="nowrap">${ago(h.first_seen)}</td>
         <td class="muted">${h.advisories.map(a => `<a href="https://osv.dev/vulnerability/${encodeURIComponent(a)}" target="_blank" rel="noopener noreferrer">${esc(a)}</a>`).join(", ")}</td>
+        <td>${h.fixed && !h.resolved ? `<button class="btn small" data-fix-host="${h.host_id}">Fix</button>` : ""}</td>
       </tr>`).join("")}</tbody></table></div>
     <h3>Links</h3>
     <ul class="links">
       ${g.cves.map(c => `<li><a href="${cveLink(c)}" target="_blank" rel="noopener noreferrer">${esc(c)} on NVD</a></li>`).join("")}
       ${refs.map(u => `<li><a href="${esc(u)}" target="_blank" rel="noopener noreferrer">${esc(u)}</a></li>`).join("")}
     </ul>`;
+  $("#cve-fix-all")?.addEventListener("click", () => fixCve(g));
+  $$("#modal-body [data-fix-host]").forEach(b => b.addEventListener("click", () => fixCve(g, Number(b.dataset.fixHost))));
+}
+
+const fixable = (g, hostId = null) => g.hosts.filter(h => h.fixed && !h.resolved && (hostId === null || h.host_id === hostId));
+const plural = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
+
+function fixCell(g) {
+  return g.fix_available
+    ? `<span class="nowrap"><span class="badge ok">Fix available</span> <button class="btn small" data-fix="${esc(g.key)}">Fix</button></span>`
+    : `<span class="muted nowrap">No fix yet</span>`;
+}
+
+// Upgrade just the packages a CVE affects, on one host or every affected host.
+function fixCve(g, hostId = null) {
+  const targets = g ? fixable(g, hostId) : [];
+  if (!targets.length) { toast("No fix is available for this host yet", "bad"); return; }
+  const hostCount = new Set(targets.map(h => h.host_id)).size;
+  openModal(`Fix ${g.key}`, `
+    <p>Upgrade the affected package${targets.length === 1 ? "" : "s"} to the fixed version, then re-scan and re-check the host${hostCount === 1 ? "" : "s"}.</p>
+    <div class="table-wrap"><table>
+      <thead><tr><th>Host</th><th>Package</th><th>Installed</th><th>Fixed in</th></tr></thead>
+      <tbody>${targets.map(h => `<tr><td>${esc(h.host_name)}</td><td class="mono">${esc(h.package)}</td>
+        <td class="mono">${esc(h.installed ?? "—")}</td><td class="mono">${esc(h.fixed)}</td></tr>`).join("")}</tbody>
+    </table></div>
+    <p class="muted">Only these packages are upgraded (on Debian and Ubuntu, every installed package built from them). Other pending updates are left alone.</p>
+    <label class="field"><span>Reboot</span>${rebootSelect("fix-reboot")}</label>
+    <div class="modal-actions">
+      <button class="btn" id="fix-cancel">Cancel</button>
+      <button class="btn danger solid" id="fix-go">Apply fix${hostCount > 1 ? ` on ${hostCount} hosts` : ""}</button>
+    </div>`);
+  $("#fix-cancel").addEventListener("click", closeModal);
+  $("#fix-go").addEventListener("click", async () => {
+    $("#fix-go").disabled = true;
+    try {
+      const { jobs } = await api("/api/cves/fix", { method: "POST", body: { key: g.key, host_id: hostId, reboot: $("#fix-reboot").value } });
+      closeModal();
+      if (jobs.length === 1) showJob(jobs[0].job_id);
+      else toast(`Fix for ${g.key} queued on ${plural(jobs.length, "host")}; progress is on the Jobs page`);
+    } catch (e) {
+      $("#fix-go").disabled = false;
+      toast(e.message, "bad");
+    }
+  });
 }
 
 function hostCvePanel(h) {
@@ -1446,7 +1495,7 @@ function hostCvePanel(h) {
       <td class="nowrap">${sevBadge(g.severity, g.score)}</td>
       <td class="nowrap"><a href="#" data-cve="${esc(g.key)}" class="mono">${esc(g.key)}</a>${kevBadge(g.kev)}</td>
       <td class="mono">${g.packages.map(esc).join(", ")}</td>
-      <td>${g.fix_available ? `<span class="badge ok">Fix available</span>` : `<span class="muted nowrap">No fix yet</span>`}</td>
+      <td>${fixCell(g)}</td>
       <td class="cve-summary">${esc(g.summary)}</td>
     </tr>`).join("")}</tbody></table>`;
   return `

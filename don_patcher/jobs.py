@@ -262,10 +262,18 @@ async def patch_host(host_id: int, job: dict, jl: JobLog) -> None:
         patches = [p for p in selected if kinds.get(p) == "patch"]
         if not packages and not patches:
             raise ValueError("No packages selected")
+    elif mode == "cve":
+        packages = selected
+        if not packages:
+            raise ValueError("No packages to fix")
     distros.validate_names(packages + patches)
 
-    script = adapter.patch_script(mode, packages, patches)
-    label = {"all": "all updates", "security": "security updates", "packages": f"{len(selected)} selected item(s)"}[mode]
+    if mode == "cve":
+        script = adapter.fix_script(packages)
+        label = f"the fix for {params.get('cve')} ({', '.join(packages)})"
+    else:
+        script = adapter.patch_script(mode, packages, patches)
+        label = {"all": "all updates", "security": "security updates", "packages": f"{len(selected)} selected item(s)"}[mode]
     jl.write(f"Applying {label} on {host['name']} ({host['os_name']})\n" + "-" * 60 + "\n")
 
     async with ssh.session(host) as conn:
@@ -299,6 +307,21 @@ async def patch_host(host_id: int, job: dict, jl: JobLog) -> None:
         await _wait_for_host(host, jl)
     jl.write("Re-scanning host...\n")
     await scan_host(host_id, jl)
+    if mode == "cve":
+        await _report_cve_fix(host_id, params.get("cve"), jl)
+
+
+async def _report_cve_fix(host_id: int, key: str | None, jl: JobLog) -> None:
+    jl.write("Re-checking vulnerabilities...\n")
+    await cves.assess(host_id)
+    still = next((g for g in cves.grouped("live", host_id) if g["key"] == key), None)
+    if still is None:
+        jl.write(f"{key} is resolved on this host.\n")
+        return
+    pending = ", ".join(f"{h['package']} {h['installed']} (fixed in {h['fixed'] or 'no release yet'})" for h in still["hosts"])
+    jl.write(f"{key} is still present: {pending}.\nThe fixed version isn't available from this host's package "
+             "repositories yet. On Ubuntu it may only be in Ubuntu Pro (ESM); otherwise try again once the "
+             "update reaches the mirrors.\n")
 
 
 async def release_upgrade_host(host_id: int, job: dict, jl: JobLog) -> None:

@@ -161,6 +161,10 @@ class Adapter:
     def patch_script(self, mode: str, packages: list[str], patches: list[str]) -> str:
         raise NotImplementedError
 
+    def fix_script(self, packages: list[str]) -> str:
+        """Upgrade the packages a vulnerability finding names (inventory names, see above)."""
+        return self.patch_script("packages", packages, [])
+
     def release_upgrade_script(self, plan: dict) -> tuple[str, str | None]:
         """Return (upgrade script, reboot script that must follow it or None)."""
         raise UnsupportedOS(f"No release upgrade path for {plan.get('product')}")
@@ -237,17 +241,30 @@ class AptAdapter(Adapter):
                 packages.add((parts[1], parts[2]))
         return sorted(packages)
 
+    _PATCH_HEAD = (
+        "set -e\n"
+        "export LC_ALL=C DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a\n"
+        'OPTS="-y -o DPkg::Lock::Timeout=300 -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold"\n'
+        "apt-get update\n"
+    )
+
     def patch_script(self, mode: str, packages: list[str], patches: list[str]) -> str:
-        script = (
-            "set -e\n"
-            "export LC_ALL=C DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a\n"
-            'OPTS="-y -o DPkg::Lock::Timeout=300 -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold"\n'
-            "apt-get update\n"
-        )
+        script = self._PATCH_HEAD
         if mode == "all":
             # full-upgrade (not plain upgrade) so new kernels and Proxmox VE updates install correctly.
             return script + "apt-get $OPTS full-upgrade\n"
         return script + f"apt-get $OPTS install --only-upgrade {_quote_all(packages)}\n"
+
+    def fix_script(self, packages: list[str]) -> str:
+        # Findings name source packages (openssl); upgrade every installed binary built from them (libssl3, openssl).
+        return self._PATCH_HEAD + (
+            f'SRCS=" {" ".join(validate_names(packages))} "\n'
+            "PKGS=$(dpkg-query -W -f='${db:Status-Abbrev}\\t${binary:Package}\\t${source:Package}\\n' 2>/dev/null"
+            " | awk -F'\\t' -v s=\"$SRCS\" '$1 ~ /^ii/ && index(s, \" \" $3 \" \") {print $2}')\n"
+            'if [ -z "$PKGS" ]; then echo "None of the affected packages are installed any more."; exit 0; fi\n'
+            'echo "Upgrading:" $PKGS\n'
+            "apt-get $OPTS install --only-upgrade $PKGS\n"
+        )
 
     def release_upgrade_script(self, plan: dict) -> tuple[str, str | None]:
         if plan["product"] == "ubuntu":

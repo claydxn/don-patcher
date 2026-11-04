@@ -1,5 +1,7 @@
 import asyncio
 import json
+import shutil
+import subprocess
 
 import pytest
 from fastapi.testclient import TestClient
@@ -249,3 +251,71 @@ def test_cve_api(ubuntu_host, monkeypatch):
         assert client.get("/api/cves", params={"min_severity": "bogus"}).status_code == 422
         host = client.get(f"/api/hosts/{ubuntu_host}").json()
         assert host["cves"]["total"] == 1 and host["cves"]["top"][0]["key"] == "CVE-2026-1"
+
+
+@pytest.mark.skipif(not shutil.which("bash") or not shutil.which("awk"), reason="needs bash and awk")
+def test_apt_fix_script_upgrades_binaries_built_from_the_source():
+    from don_patcher import distros
+    script = distros.AptAdapter().fix_script(["openssl", "glibc"])
+    # Stand-ins for dpkg-query and apt-get, so the real selection logic runs.
+    fakes = (
+        "dpkg-query() { printf 'ii \topenssl:amd64\topenssl\nii \tlibssl3t64:amd64\topenssl\n"
+        "ii \tlibc6:amd64\tglibc\nrc \tlibc-old:amd64\tglibc\nii \tcurl:amd64\tcurl\n"
+        "ii \topenssl-provider-legacy:amd64\topenssl-provider\n'; }\n"
+        "apt-get() { echo \"apt-get $*\"; }\n"
+    )
+    out = subprocess.run(["bash", "-c", fakes + script], capture_output=True, text=True, check=True).stdout
+    assert "Upgrading: openssl:amd64 libssl3t64:amd64 libc6:amd64" in out
+    assert out.strip().endswith("install --only-upgrade openssl:amd64 libssl3t64:amd64 libc6:amd64")
+    with pytest.raises(ValueError):
+        distros.AptAdapter().fix_script(["openssl; reboot"])
+    assert "upgrade openssl-libs" in distros.DnfAdapter().fix_script(["openssl-libs"])
+
+
+def test_cve_fix_api_and_job(ubuntu_host, monkeypatch):
+    from contextlib import asynccontextmanager
+    from don_patcher import jobs
+    monkeypatch.setattr(cves, "_http", FakeOSV(RECORDS, {("openssh", "1:9.6p1-3ubuntu13"): ["UBUNTU-CVE-2026-1"],
+                                                       ("openssl", "3.0.13-0ubuntu3"): ["UBUNTU-CVE-2026-2"]}))
+    db.execute("UPDATE hosts SET os_family = 'apt' WHERE id = ?", (ubuntu_host,))
+    host = db.one("SELECT * FROM hosts WHERE id = ?", (ubuntu_host,))
+    cves.store_inventory(host, [("openssh", "1:9.6p1-3ubuntu13"), ("openssl", "3.0.13-0ubuntu3")])
+    asyncio.run(cves.assess(ubuntu_host))
+
+    queued = []
+    monkeypatch.setattr(jobs, "enqueue", lambda host_id, kind, **kw: queued.append((host_id, kind, kw)) or 77)
+    with TestClient(app) as client:
+        assert client.post("/api/login", json={"username": "admin", "password": "test-password-123"}, headers=H).status_code == 200
+        r = client.post("/api/cves/fix", json={"key": "CVE-2026-1", "reboot": "never"}, headers=H)
+        assert r.status_code == 200 and r.json()["jobs"] == [{"host_id": ubuntu_host, "host_name": "cve-host", "job_id": 77}]
+        assert queued == [(ubuntu_host, "patch", {"mode": "cve", "packages": ["openssh"], "reboot": "never",
+                                                  "user": "admin", "params": {"cve": "CVE-2026-1"}})]
+        assert client.post("/api/cves/fix", json={"key": "CVE-2026-2"}, headers=H).status_code == 400  # no fixed version
+        assert client.post("/api/cves/fix", json={"key": "CVE-1999-0001"}, headers=H).status_code == 404
+        assert client.post("/api/cves/fix", json={"key": "CVE-2026-1"}).status_code == 403  # CSRF header required
+
+    # The job upgrades just that package, re-scans, and reports the CVE resolved.
+    scripts = []
+
+    @asynccontextmanager
+    async def fake_session(h):
+        yield object()
+
+    async def fake_run(conn, script, **kw):
+        scripts.append(script)
+        return 0, "", ""
+
+    async def fake_scan(hid, jl):
+        cves.store_inventory(host, [("openssh", "1:9.6p1-3ubuntu13.9"), ("openssl", "3.0.13-0ubuntu3")])
+
+    monkeypatch.setattr(jobs.ssh, "session", fake_session)
+    monkeypatch.setattr(jobs.ssh, "run", fake_run)
+    monkeypatch.setattr(jobs, "scan_host", fake_scan)
+    job_id = db.execute("INSERT INTO jobs(host_id, kind, mode, packages, reboot, status, params) "
+                        "VALUES (?, 'patch', 'cve', ?, 'never', 'running', ?)",
+                        (ubuntu_host, json.dumps(["openssh"]), json.dumps({"cve": "CVE-2026-1"})))
+    log = jobs.JobLog(job_id)
+    asyncio.run(jobs.patch_host(ubuntu_host, db.one("SELECT * FROM jobs WHERE id = ?", (job_id,)), log))
+    assert 'SRCS=" openssh "' in scripts[0]
+    assert "CVE-2026-1 is resolved on this host" in "".join(log.parts)
+    assert [g["key"] for g in cves.report("resolved", host_id=ubuntu_host)["items"]] == ["CVE-2026-1"]

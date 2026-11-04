@@ -36,6 +36,7 @@ don-patcher is a self-hosted web app for monitoring and patching Linux servers. 
 - **Vulnerability (CVE) tracking:** every scan records each host's installed packages. don-patcher checks them against [OSV.dev](https://osv.dev) for that host's exact distro release, then re-checks daily so newly published CVEs appear between scans.
   - **CVEs tab:** live and resolved vulnerabilities, grouped by CVE across hosts. Each shows severity (CVSS v3 score, or the distro's own rating), whether a fixed package is available, the affected hosts with their installed and fixed versions, and when it was first seen.
   - **Exploited flag:** anything on CISA's [Known Exploited Vulnerabilities](https://www.cisa.gov/known-exploited-vulnerabilities-catalog) list is flagged, including ransomware use, and sorted to the top.
+  - **One-click fix:** a CVE with a fixed package available gets a **Fix** button, on one host or every affected host. It upgrades only the affected packages (on Debian and Ubuntu, every installed package built from the affected source package), with your choice of reboot. It then re-scans and reports whether the CVE is resolved. If the fixed version isn't in the host's repositories yet (for example, Ubuntu Pro-only fixes), the job log says so.
   - **History:** when a patch removes a vulnerability, it moves to **Resolved** with the date, rather than disappearing.
   - **Host pages:** each one shows its top live CVEs.
   - **Coverage:**

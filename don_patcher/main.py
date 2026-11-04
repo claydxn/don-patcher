@@ -227,7 +227,7 @@ async def get_host(host_id: int, user: str = Depends(current_user)):
     host["schedules"] = schedules.for_host(host)
     host["cves"] = await asyncio.to_thread(cves.host_summary, host_id)
     host["updates"] = db.query("SELECT * FROM updates WHERE host_id = ? ORDER BY security DESC, kind, package", (host_id,))
-    host["jobs"] = db.query("SELECT id, kind, mode, status, created_by, created, finished FROM jobs "
+    host["jobs"] = db.query("SELECT id, kind, mode, status, created_by, created, finished, params FROM jobs "
                             "WHERE host_id = ? ORDER BY id DESC LIMIT 15", (host_id,))
     return host
 
@@ -384,6 +384,35 @@ async def cve_assess(host_id: int | None = None, user: str = Depends(current_use
     for hid in ids:
         cves.assess_soon(hid)
     return {"queued": len(ids)}
+
+
+class CveFixIn(BaseModel):
+    key: str = Field(max_length=100)
+    host_id: int | None = None
+    reboot: Reboot = "if_required"
+
+
+@app.post("/api/cves/fix")
+async def cve_fix(body: CveFixIn, user: str = Depends(current_user)):
+    """Upgrade the affected packages on every host (or one host) where a fix for this CVE is available."""
+    group = next((g for g in await asyncio.to_thread(cves.grouped, "live") if g["key"] == body.key), None)
+    if group is None:
+        raise HTTPException(404, "This vulnerability isn't live on any host")
+    targets: dict[int, list[str]] = {}
+    for h in group["hosts"]:
+        if h["fixed"] and h["resolved"] is None and body.host_id in (None, h["host_id"]):
+            targets.setdefault(h["host_id"], []).append(h["package"])
+    if not targets:
+        raise HTTPException(400, "No fix is available for the selected host(s) yet")
+    queued = []
+    for hid, packages in targets.items():
+        host = _host_or_404(hid)
+        if not host["os_family"]:
+            continue
+        job_id = jobs.enqueue(hid, "patch", mode="cve", packages=sorted(set(packages)), reboot=body.reboot,
+                              user=user, params={"cve": body.key})
+        queued.append({"host_id": hid, "host_name": host["name"], "job_id": job_id})
+    return {"jobs": queued}
 
 
 # ---------------------------------------------------------------- Proxmox backups
